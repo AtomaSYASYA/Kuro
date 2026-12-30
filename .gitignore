@@ -1,0 +1,26 @@
+# Build artifacts
+/target/
+/bin/
+/data/
+/portable/
+
+# Releases & binaries
+*.exe
+*.dll
+*.zip
+*.apk
+
+# User data, cookies & secrets
+library.json
+cookies.txt
+*cookies*
+*.log
+.env
+*.jks
+*.keystore
+
+# IDE / OS
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
