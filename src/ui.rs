@@ -2380,66 +2380,88 @@ impl KuroApp {
         }
     }
 
-    fn peek_next_track_for_prefetch(&self) -> Option<Track> {
+    fn peek_next_tracks_for_prefetch(&self, max_items: usize) -> Vec<Track> {
+        let mut out = Vec::new();
+        if max_items == 0 {
+            return out;
+        }
         // Priority 1: Manual Queue
         if !self.queue.is_empty() {
-            let q_next = match (self.current_queue_index, self.library.repeat) {
+            let start = match (self.current_queue_index, self.library.repeat) {
                 (Some(i), RepeatMode::One) => Some(i),
                 (Some(i), _) if i + 1 < self.queue.len() => Some(i + 1),
                 (Some(_), RepeatMode::All) => Some(0),
                 (None, _) => Some(0),
                 _ => None,
             };
-            if let Some(idx) = q_next {
-                if self.current_queue_index != Some(idx) {
-                    if let Some(t) = self.queue.get(idx) {
-                        return Some(t.clone());
+            if let Some(mut idx) = start {
+                while out.len() < max_items && idx < self.queue.len() {
+                    if self.current_queue_index != Some(idx) {
+                        let t = &self.queue[idx];
+                        if !out.iter().any(|x: &Track| x.id == t.id) {
+                            out.push(t.clone());
+                        }
                     }
+                    idx += 1;
                 }
             }
         }
         // Priority 2: Active Play Context (Mix / Playlist / Liked / Downloads / Discover)
-        if !self.play_context.is_empty() {
-            let c_next = match (self.play_context_index, self.library.repeat) {
+        if out.len() < max_items && !self.play_context.is_empty() {
+            let start = match (self.play_context_index, self.library.repeat) {
                 (Some(i), RepeatMode::One) => Some(i),
                 (Some(i), _) if i + 1 < self.play_context.len() => Some(i + 1),
                 (Some(_), RepeatMode::All) => Some(0),
                 _ => None,
             };
-            if let Some(idx) = c_next {
-                if self.play_context_index != Some(idx) {
-                    if let Some(t) = self.play_context.get(idx) {
-                        return Some(t.clone());
+            if let Some(mut idx) = start {
+                while out.len() < max_items && idx < self.play_context.len() {
+                    if self.play_context_index != Some(idx) {
+                        let t = &self.play_context[idx];
+                        if !out.iter().any(|x: &Track| x.id == t.id) {
+                            out.push(t.clone());
+                        }
                     }
+                    idx += 1;
                 }
             }
         }
         // Priority 3: Autoplay Wave pool
-        if self.library.autoplay {
-            if let Some(t) = self.autoplay_pool.front() {
-                return Some(t.clone());
+        if out.len() < max_items && self.library.autoplay {
+            for t in &self.autoplay_pool {
+                if out.len() >= max_items {
+                    break;
+                }
+                if !out.iter().any(|x: &Track| x.id == t.id) {
+                    out.push(t.clone());
+                }
             }
         }
-        None
+        out
     }
 
     fn prefetch_next_track(&mut self) {
-        let Some(next) = self.peek_next_track_for_prefetch() else {
-            return;
-        };
-        if is_local_track(&next) || storage::local_track_path(&next.id).is_some() {
+        let targets: Vec<(String, bool)> = self
+            .peek_next_tracks_for_prefetch(2)
+            .into_iter()
+            .filter(|t| !is_local_track(t) && storage::local_track_path(&t.id).is_none())
+            .map(|t| {
+                let video = self.video_mode != VideoMode::Off && t.supports_video();
+                (t.url, video)
+            })
+            .collect();
+        if targets.is_empty() {
             return;
         }
-        let video = self.video_mode != VideoMode::Off && next.supports_video();
-        let key = (next.url.clone(), video);
-        if self.last_prefetched_key.as_ref() == Some(&key) {
+        if self.last_prefetched_key.as_ref() == targets.first() {
             return;
         }
-        self.last_prefetched_key = Some(key);
-        let url = next.url;
+        self.last_prefetched_key = targets.first().cloned();
         let cookies = self.library.cookies_browser.clone();
         thread::spawn(move || {
-            ytdlp::prefetch_stream(&url, video, cookies.as_deref());
+            for (url, video) in targets {
+                ytdlp::prefetch_stream(&url, video, cookies.as_deref());
+            }
         });
     }
 
