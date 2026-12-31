@@ -76,6 +76,127 @@ pub fn downloads_dir() -> PathBuf {
     dir
 }
 
+const AUDIO_CACHE_MAX_BYTES: u64 = 250 * 1024 * 1024;
+const AUDIO_CACHE_MAX_FILE_BYTES: u64 = 26 * 1024 * 1024;
+const AUDIO_CACHE_MAX_DURATION_SECS: u64 = 15 * 60;
+
+pub fn audio_cache_dir() -> PathBuf {
+    let dir = data_dir().join("audio_cache");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn audio_cache_path(track_id: &str) -> Option<PathBuf> {
+    let path = audio_cache_dir().join(format!("{}.audio", sanitize_track_id(track_id)));
+    let meta = fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() < 32 * 1024 {
+        return None;
+    }
+    Some(path)
+}
+
+/// Quietly caches a direct HTTP audio stream (`<= 15m`, `<= 26 MB`, non-HLS) in `data/audio_cache/`
+/// on a background thread so replaying or pressing Prev starts in ~0ms.
+pub fn maybe_cache_audio_async(
+    track_id: String,
+    url: String,
+    duration_secs: u64,
+    proxy: Option<String>,
+) {
+    let low = url.to_ascii_lowercase();
+    if !low.starts_with("http")
+        || low.contains(".m3u8")
+        || low.contains("hls_playlist")
+        || duration_secs > AUDIO_CACHE_MAX_DURATION_SECS
+        || audio_cache_path(&track_id).is_some()
+    {
+        return;
+    }
+    let _ = thread::Builder::new()
+        .name("kuro-audio-cache".to_string())
+        .spawn(move || {
+            thread::sleep(Duration::from_millis(2500));
+            if audio_cache_path(&track_id).is_some() {
+                return;
+            }
+            let dir = audio_cache_dir();
+            let safe = sanitize_track_id(&track_id);
+            let target = dir.join(format!("{safe}.audio"));
+            let tmp = dir.join(format!("{safe}.tmp"));
+            let mut cmd = Command::new("curl.exe");
+            cmd.args([
+                "-fsSL",
+                "--ipv4",
+                "--http1.1",
+                "--ssl-no-revoke",
+                "--max-time",
+                "60",
+                "--max-filesize",
+                &AUDIO_CACHE_MAX_FILE_BYTES.to_string(),
+                "-A",
+                "Kuro/2.8",
+                "-o",
+            ]);
+            cmd.arg(&tmp);
+            if let Some(ref p) = proxy {
+                if !p.trim().is_empty() {
+                    cmd.arg("-x").arg(p.trim());
+                }
+            }
+            cmd.arg(&url)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            let ok = cmd.status().is_ok_and(|s| s.success());
+            let valid_size = fs::metadata(&tmp)
+                .ok()
+                .is_some_and(|m| m.is_file() && m.len() >= 32 * 1024 && m.len() <= AUDIO_CACHE_MAX_FILE_BYTES);
+            if ok && valid_size {
+                let _ = fs::remove_file(&target);
+                if fs::rename(&tmp, &target).is_err() {
+                    let _ = fs::remove_file(&tmp);
+                } else {
+                    trim_audio_cache(&dir);
+                }
+            } else {
+                let _ = fs::remove_file(&tmp);
+            }
+        });
+}
+
+fn trim_audio_cache(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some("audio") {
+                return None;
+            }
+            let meta = e.metadata().ok()?;
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            Some((p, meta.len(), mtime))
+        })
+        .collect();
+    let mut total: u64 = files.iter().map(|(_, len, _)| *len).sum();
+    if total <= AUDIO_CACHE_MAX_BYTES {
+        return;
+    }
+    files.sort_by_key(|(_, _, mtime)| *mtime);
+    for (p, len, _) in files {
+        if total <= AUDIO_CACHE_MAX_BYTES {
+            break;
+        }
+        if fs::remove_file(p).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
 /// Sanitizes a track ID into a Windows-safe filename stem (max 64 chars).
 pub fn sanitize_track_id(track_id: &str) -> String {
     let sanitized: String = track_id

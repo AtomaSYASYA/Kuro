@@ -2073,18 +2073,25 @@ impl KuroApp {
         };
 
         if eff_mode == VideoMode::Off {
-            let local_opt = storage::local_track_path(&track.id).or_else(|| {
-                if is_local_file {
-                    let p = PathBuf::from(&track.url);
-                    if p.exists() {
-                        Some(p)
+            let mut is_auto_cached = false;
+            let local_opt = storage::local_track_path(&track.id)
+                .or_else(|| {
+                    if is_local_file {
+                        let p = PathBuf::from(&track.url);
+                        if p.exists() {
+                            Some(p)
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
-                } else {
-                    None
-                }
-            });
+                })
+                .or_else(|| {
+                    let cached = storage::audio_cache_path(&track.id)?;
+                    is_auto_cached = true;
+                    Some(cached)
+                });
             if let Some(local_path) = local_opt {
                 ytdlp::cancel_active_resolve();
                 self.resolve_gen = self.resolve_gen.wrapping_add(1);
@@ -2114,7 +2121,8 @@ impl KuroApp {
                     self.status_text = "Failed to play local file".to_string();
                 } else {
                     self.start_fade_in_if_enabled();
-                    self.status_text = format!("Playing (offline): {}", truncate_text(&title, 20));
+                    let label = if is_auto_cached { "cached" } else { "offline" };
+                    self.status_text = format!("Playing ({label}): {}", truncate_text(&title, 20));
                     self.prefetch_next_track();
                 }
                 return;
@@ -3330,6 +3338,12 @@ impl KuroApp {
                 match outcome.result {
                     Ok(stream) => {
                         let title = outcome.track.title.clone();
+                        let cache_id = outcome.track.id.clone();
+                        let cache_dur = outcome.track.duration_secs;
+                        let cache_url = stream.primary_url.clone();
+                        let should_cache = outcome.video_mode == VideoMode::Off
+                            && !is_local_track(&outcome.track)
+                            && storage::local_track_path(&cache_id).is_none();
                         self.pending_track = None;
                         self.pending_start_pos = None;
                         if let Err(err) = self.mpv.load_resolved_track(
@@ -3351,6 +3365,14 @@ impl KuroApp {
                             }
                             self.status_text =
                                 format!("Playing: {}", truncate_text(&title, 26));
+                            if should_cache {
+                                storage::maybe_cache_audio_async(
+                                    cache_id,
+                                    cache_url,
+                                    cache_dur,
+                                    ytdlp::get_global_proxy(),
+                                );
+                            }
                             self.prefetch_next_track();
                         }
                     }
