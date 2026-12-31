@@ -6417,16 +6417,23 @@ impl KuroApp {
                             let top_pad = ((body_h - stack_h) * 0.46).max(20.0) + cascade_y * 0.5;
                             ui.add_space(top_pad);
 
-                            // Huge crisp static square cover (r=0, 1px hairline + [ ] brackets)
+                            // Huge crisp static square cover (r=0, 1px hairline + [ ] brackets + smooth zoom/fade on switch)
                             let (art_rect, _) =
                                 ui.allocate_exact_size(Vec2::splat(art_side), Sense::hover());
                             let alpha = self.thumb_alpha(&track.id, now);
+                            let eased_a = 1.0 - (1.0 - alpha).powi(3);
+                            let anim_art_rect = if anim && eased_a < 0.999 {
+                                let inset = (1.0 - eased_a) * (art_side * 0.04);
+                                art_rect.shrink(inset)
+                            } else {
+                                art_rect
+                            };
                             draw_thumbnail(
                                 ui,
-                                art_rect,
+                                anim_art_rect,
                                 cover_tex.as_ref(),
                                 0.0,
-                                alpha,
+                                eased_a,
                                 false,
                                 false,
                                 false,
@@ -6515,13 +6522,14 @@ impl KuroApp {
 
                             if self.library.visualizer_enabled {
                                 ui.add_space(12.0);
-                                // Live 28-bar Dot-Matrix Hi-Fi Visualizer with falling red peak dots
+                                // Live 28-bar Visualizer (Bars / Line / Pulse)
                                 paint_hifi_visualizer(
                                     ui,
                                     art_side,
-                                    28.0,
+                                    32.0,
                                     &self.vis_bars,
                                     &self.vis_peaks,
+                                    &self.library.visualizer_style,
                                     &pal,
                                 );
                             }
@@ -8350,6 +8358,32 @@ impl KuroApp {
                                 } else {
                                     "Visualizer: Off".to_string()
                                 };
+                            }
+                        });
+                    });
+
+                    // Visualizer style selector (matches Android: BARS | LINE | PULSE)
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Style")
+                                .size(12.5)
+                                .color(pal.on_surface_variant),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let cur_style = self.library.visualizer_style.to_ascii_lowercase();
+                            for (key, label) in [("pulse", "PULSE"), ("line", "LINE"), ("bars", "BARS")] {
+                                let selected = cur_style == key
+                                    || (key == "bars" && cur_style != "line" && cur_style != "pulse");
+                                let st = if selected {
+                                    M3BtnStyle::Filled
+                                } else {
+                                    M3BtnStyle::Tonal
+                                };
+                                if m3_button(ui, label, st, 26.0, &pal) {
+                                    self.library.visualizer_style = key.to_string();
+                                    self.save_lib();
+                                }
                             }
                         });
                     });
@@ -14960,50 +14994,101 @@ fn paint_hifi_visualizer(
     height: f32,
     bars: &[f32; 28],
     peaks: &[f32; 28],
+    style: &str,
     pal: &M3Palette,
 ) {
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let p = ui.painter();
     const COLS: usize = 28;
-    const ROWS: usize = 6;
 
-    let col_step = rect.width() / COLS as f32;
-    let bar_w = (col_step * 0.56).clamp(2.5, 8.0);
-    let cell_h = (rect.height() - (ROWS as f32 - 1.0) * 2.0) / ROWS as f32;
-    let seg_h = cell_h.clamp(1.5, 3.0);
-    let row_step = (rect.height() - seg_h) / (ROWS as f32 - 1.0);
-
-    for i in 0..COLS {
-        let cx = rect.left() + (i as f32 + 0.5) * col_step;
-        let val = bars[i].clamp(0.0, 1.0);
-        let peak = peaks[i].clamp(0.0, 1.0);
-        let lit_rows = (val * ROWS as f32).round() as usize;
-        let peak_row = ((peak * (ROWS as f32 - 1.0)).round() as usize).min(ROWS - 1);
-
-        // Baseline micro dot
-        let base_y = rect.bottom() - seg_h * 0.5;
-        p.rect_filled(
-            Rect::from_center_size(pos2(cx, base_y), vec2(bar_w, seg_h)),
-            CornerRadius::ZERO,
-            Color32::from_rgb(24, 24, 24),
-        );
-
-        for r in 0..lit_rows {
-            let y = rect.bottom() - seg_h * 0.5 - r as f32 * row_step;
-            p.rect_filled(
-                Rect::from_center_size(pos2(cx, y), vec2(bar_w, seg_h)),
-                CornerRadius::ZERO,
-                pal.on_surface,
+    match style.to_ascii_lowercase().as_str() {
+        "line" => {
+            let mut pts = Vec::with_capacity(COLS);
+            let step = rect.width() / (COLS - 1) as f32;
+            let base_y = rect.bottom() - rect.height() * 0.12;
+            let amp_h = rect.height() * 0.78;
+            for i in 0..COLS {
+                let v = bars[i].clamp(0.0, 1.0);
+                pts.push(pos2(rect.left() + i as f32 * step, base_y - v * amp_h));
+            }
+            p.line_segment(
+                [pos2(rect.left(), base_y), pos2(rect.right(), base_y)],
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
             );
+            let glow_col = Color32::from_rgba_unmultiplied(
+                pal.primary.r(),
+                pal.primary.g(),
+                pal.primary.b(),
+                72,
+            );
+            p.add(egui::Shape::line(pts.clone(), Stroke::new(4.5_f32, glow_col)));
+            p.add(egui::Shape::line(pts, Stroke::new(1.8_f32, pal.primary)));
         }
-
-        if peak > 0.04 {
-            let py = rect.bottom() - seg_h * 0.5 - peak_row as f32 * row_step;
-            p.rect_filled(
-                Rect::from_center_size(pos2(cx, py), vec2(bar_w, seg_h)),
-                CornerRadius::ZERO,
-                pal.primary,
+        "pulse" => {
+            let col_step = rect.width() / COLS as f32;
+            let bar_w = (col_step * 0.52).clamp(2.5, 7.5);
+            let cy = rect.center().y;
+            p.line_segment(
+                [pos2(rect.left(), cy), pos2(rect.right(), cy)],
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
             );
+            for i in 0..COLS {
+                let cx = rect.left() + (i as f32 + 0.5) * col_step;
+                let v = bars[i].clamp(0.0, 1.0);
+                let half_h = rect.height() * 0.08 + v * rect.height() * 0.42;
+                let col = if v > 0.86 {
+                    pal.error
+                } else {
+                    lerp_c(pal.surface_highest, pal.primary, 0.35 + v * 0.65)
+                };
+                p.rect_filled(
+                    Rect::from_center_size(pos2(cx, cy), vec2(bar_w, half_h * 2.0)),
+                    CornerRadius::same(1),
+                    col,
+                );
+            }
+        }
+        _ => {
+            const ROWS: usize = 6;
+            let col_step = rect.width() / COLS as f32;
+            let bar_w = (col_step * 0.56).clamp(2.5, 8.0);
+            let cell_h = (rect.height() - (ROWS as f32 - 1.0) * 2.0) / ROWS as f32;
+            let seg_h = cell_h.clamp(1.5, 3.0);
+            let row_step = (rect.height() - seg_h) / (ROWS as f32 - 1.0);
+
+            for i in 0..COLS {
+                let cx = rect.left() + (i as f32 + 0.5) * col_step;
+                let val = bars[i].clamp(0.0, 1.0);
+                let peak = peaks[i].clamp(0.0, 1.0);
+                let lit_rows = (val * ROWS as f32).round() as usize;
+                let peak_row = ((peak * (ROWS as f32 - 1.0)).round() as usize).min(ROWS - 1);
+
+                // Baseline micro dot
+                let base_y = rect.bottom() - seg_h * 0.5;
+                p.rect_filled(
+                    Rect::from_center_size(pos2(cx, base_y), vec2(bar_w, seg_h)),
+                    CornerRadius::ZERO,
+                    Color32::from_rgb(24, 24, 24),
+                );
+
+                for r in 0..lit_rows {
+                    let y = rect.bottom() - seg_h * 0.5 - r as f32 * row_step;
+                    p.rect_filled(
+                        Rect::from_center_size(pos2(cx, y), vec2(bar_w, seg_h)),
+                        CornerRadius::ZERO,
+                        pal.on_surface,
+                    );
+                }
+
+                if peak > 0.04 {
+                    let py = rect.bottom() - seg_h * 0.5 - peak_row as f32 * row_step;
+                    p.rect_filled(
+                        Rect::from_center_size(pos2(cx, py), vec2(bar_w, seg_h)),
+                        CornerRadius::ZERO,
+                        pal.primary,
+                    );
+                }
+            }
         }
     }
 }
