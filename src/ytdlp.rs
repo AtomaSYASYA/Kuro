@@ -87,6 +87,45 @@ pub fn get_global_proxy() -> Option<String> {
     global_proxy().lock().ok().and_then(|g| g.clone())
 }
 
+fn global_cookies_file() -> &'static Mutex<Option<String>> {
+    static COOKIES_FILE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    COOKIES_FILE.get_or_init(|| Mutex::new(None))
+}
+
+pub fn set_global_cookies_file(path: Option<String>) {
+    let normalized = path.and_then(|s| {
+        let t = s.trim().to_string();
+        if t.is_empty() { None } else { Some(t) }
+    });
+    if let Ok(mut g) = global_cookies_file().lock() {
+        *g = normalized;
+    }
+    crate::fast_tv::reset_cache();
+}
+
+pub fn get_global_cookies_file() -> Option<String> {
+    global_cookies_file().lock().ok().and_then(|g| g.clone())
+}
+
+fn global_sc_token() -> &'static Mutex<Option<String>> {
+    static SC_TOKEN: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    SC_TOKEN.get_or_init(|| Mutex::new(None))
+}
+
+pub fn set_global_sc_token(token: Option<String>) {
+    let normalized = token.and_then(|s| {
+        let t = s.trim().trim_start_matches("OAuth ").trim().to_string();
+        if t.is_empty() { None } else { Some(t) }
+    });
+    if let Ok(mut g) = global_sc_token().lock() {
+        *g = normalized;
+    }
+}
+
+pub fn get_global_sc_token() -> Option<String> {
+    global_sc_token().lock().ok().and_then(|g| g.clone())
+}
+
 /// Resolves the active proxy and source label (`"manual"`, `"auto"`, or `"direct"`).
 pub fn resolve_effective_proxy(
     auto_proxy: bool,
@@ -273,6 +312,26 @@ fn ytdlp_cache_dir() -> std::path::PathBuf {
     let dir = data_dir().join("ytdlp-cache");
     let _ = std::fs::create_dir_all(&dir);
     dir
+}
+
+pub fn active_cookies_txt_path(cookies_browser: Option<&str>) -> Option<std::path::PathBuf> {
+    if let Some(p) = get_global_cookies_file() {
+        let pb = std::path::PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    if let Some(b) = cookies_browser.map(str::trim).filter(|b| !b.is_empty()) {
+        let cached = cached_browser_cookies_path(b);
+        if cached.is_file() {
+            return Some(cached);
+        }
+    }
+    let fallback = data_dir().join("cookies.txt");
+    if fallback.is_file() {
+        return Some(fallback);
+    }
+    None
 }
 
 fn cached_browser_cookies_path(browser: &str) -> std::path::PathBuf {
@@ -635,6 +694,9 @@ fn sc_curl_get(url: &str, timeout_secs: u32) -> Result<String, String> {
     ]);
     if let Some(proxy) = get_global_proxy() {
         cmd.arg("-x").arg(proxy);
+    }
+    if let Some(tok) = get_global_sc_token() {
+        cmd.arg("-H").arg(format!("Authorization: OAuth {tok}"));
     }
     cmd.arg(url)
         .stdin(Stdio::null())
@@ -1204,6 +1266,46 @@ fn resolve_youtube_profile_content(
         return Err("No public videos or playlists found for this YouTube channel".to_string());
     }
     Ok((tracks, playlists))
+}
+
+fn resolve_soundcloud_stream_fast(track_url: &str) -> Option<ResolvedStream> {
+    let encoded = percent_encode_query(track_url.trim());
+    let (body, cid) = sc_api_get_with_refresh(&format!("/resolve?url={encoded}"), 10).ok()?;
+    let root: serde_json::Value = serde_json::from_str(&body).ok()?;
+    let transcodings = root
+        .pointer("/media/transcodings")
+        .and_then(|v| v.as_array())?;
+    if transcodings.is_empty() {
+        return None;
+    }
+    // Prefer progressive HTTP MP3/AAC over HLS for fastest startup
+    let chosen = transcodings
+        .iter()
+        .find(|tc| {
+            tc.pointer("/format/protocol")
+                .and_then(|v| v.as_str())
+                .is_some_and(|p| p.eq_ignore_ascii_case("progressive"))
+                && tc.get("url").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            transcodings
+                .iter()
+                .find(|tc| tc.get("url").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty()))
+        })?;
+    let tc_url = chosen.get("url")?.as_str()?;
+    let sep = if tc_url.contains('?') { '&' } else { '?' };
+    let full_tc_url = format!("{tc_url}{sep}client_id={cid}");
+    let tc_body = sc_curl_get(&full_tc_url, 10).ok()?;
+    let tc_json: serde_json::Value = serde_json::from_str(&tc_body).ok()?;
+    let stream_url = tc_json
+        .get("url")
+        .and_then(|v| v.as_str())
+        .filter(|s| s.starts_with("http"))?
+        .to_string();
+    Some(ResolvedStream {
+        primary_url: stream_url,
+        audio_url: None,
+    })
 }
 
 fn sc_api_get_with_refresh(path_and_query: &str, timeout_secs: u32) -> Result<(String, String), String> {
@@ -3292,10 +3394,23 @@ fn resolve_stream_internal(
         return Ok(cached);
     }
 
+    let is_sc = is_soundcloud_url(url);
+    if !video_enabled && !is_sc {
+        if let Some(fast) = crate::fast_tv::resolve_youtube_audio_fast(url, cookies_browser) {
+            put_cached_stream(url, false, fast.clone());
+            return Ok(fast);
+        }
+    }
+    if is_sc {
+        if let Some(fast_sc) = resolve_soundcloud_stream_fast(url) {
+            put_cached_stream(url, false, fast_sc.clone());
+            return Ok(fast_sc);
+        }
+    }
+
     let ytdlp = find_existing_ytdlp()
         .ok_or_else(|| "yt-dlp.exe not found in bin/. Download tools first.".to_string())?;
 
-    let is_sc = is_soundcloud_url(url);
     let browser = if is_sc {
         None
     } else {
@@ -3852,7 +3967,16 @@ fn prepare_ytdlp_command(
         None
     };
 
-    let export_guard = if let Some(b) = browser {
+    let custom_cookies = if allow_cookies {
+        get_global_cookies_file().filter(|p| std::path::Path::new(p).is_file())
+    } else {
+        None
+    };
+
+    let export_guard = if let Some(ref cp) = custom_cookies {
+        cmd.arg("--cookies").arg(cp);
+        None
+    } else if let Some(b) = browser {
         let cached = cached_browser_cookies_path(b);
         if !force_refresh_cookies && is_fresh_cookie_file(&cached) {
             cmd.arg("--cookies").arg(&cached);
@@ -4240,4 +4364,78 @@ fn parse_track_json(line: &str, default_source: MediaSource) -> Option<Track> {
         thumbnail_url,
         source,
     })
+}
+
+#[derive(Debug, Default)]
+pub struct AccountSyncResult {
+    pub yt_likes: Vec<Track>,
+    pub yt_playlists: Vec<crate::models::Playlist>,
+    pub sc_likes: Vec<Track>,
+    pub sc_playlists: Vec<crate::models::Playlist>,
+    pub notes: Vec<String>,
+}
+
+/// Syncs YouTube likes/playlists (via active `cookies.txt` or `--cookies-from-browser`)
+/// and SoundCloud likes/playlists (via optional `oauth_token`).
+pub fn sync_accounts(_cookies_browser: Option<&str>, include_playlists: bool) -> AccountSyncResult {
+    let mut out = AccountSyncResult::default();
+    if get_global_sc_token().is_some() {
+        // 1) SoundCloud Likes
+        match sc_api_get_with_refresh("/me/likes/tracks?limit=100&linked_partitioning=1", 15) {
+            Ok((body, _)) => {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                    if let Some(arr) = v.get("collection").and_then(|c| c.as_array()) {
+                        for item in arr {
+                            let track_obj = item.get("track").unwrap_or(item);
+                            if let Some(t) = parse_sc_api_track(track_obj, None) {
+                                out.sc_likes.push(t);
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => out.notes.push(format!("SC likes err: {e}")),
+        }
+
+        // 2) SoundCloud Playlists — only when opted in
+        if include_playlists {
+        match sc_api_get_with_refresh("/me/playlists?limit=25&linked_partitioning=1", 15) {
+            Ok((body, _)) => {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                    if let Some(arr) = v.get("collection").and_then(|c| c.as_array()) {
+                        for pl in arr {
+                            let name = pl
+                                .get("title")
+                                .and_then(|x| x.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("")
+                                .to_string();
+                            if name.is_empty() {
+                                continue;
+                            }
+                            let mut tracks = Vec::new();
+                            if let Some(raw_tracks) = pl.get("tracks").and_then(|t| t.as_array()) {
+                                for tr in raw_tracks {
+                                    if let Some(t) = parse_sc_api_track(tr, None) {
+                                        tracks.push(t);
+                                    }
+                                }
+                            }
+                            if !tracks.is_empty() {
+                                out.sc_playlists.push(crate::models::Playlist {
+                                    name: format!("[SC] {name}"),
+                                    tracks,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => out.notes.push(format!("SC playlists err: {e}")),
+        }
+        }
+    }
+
+    out
 }

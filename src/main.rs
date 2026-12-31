@@ -2,6 +2,7 @@
 
 mod audio_vis;
 mod downloader;
+mod fast_tv;
 mod icons;
 mod models;
 mod mpv;

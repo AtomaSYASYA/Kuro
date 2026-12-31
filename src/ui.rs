@@ -244,6 +244,7 @@ enum ProfileSubTab {
 enum SettingsTab {
     Audio,
     Appearance,
+    Accounts,
     Sync,
     Network,
     Other,
@@ -304,6 +305,15 @@ enum YtDlpUpdateEvent {
         auto_update: bool,
     },
     Updated(Result<String, String>),
+}
+
+enum KuroUpdateEvent {
+    Checked {
+        latest: Result<String, String>,
+        silent: bool,
+    },
+    ReadyToRestart,
+    Failed(String),
 }
 
 enum TrackDownloadEvent {
@@ -523,13 +533,24 @@ pub struct KuroApp {
     ytdlp_updating: bool,
     ytdlp_update_status: Option<String>,
     ytdlp_update_rx: Option<Receiver<YtDlpUpdateEvent>>,
+    kuro_latest_version: Option<String>,
+    kuro_update_available: bool,
+    kuro_checking_update: bool,
+    kuro_updating: bool,
+    kuro_update_status: Option<String>,
+    kuro_update_rx: Option<Receiver<KuroUpdateEvent>>,
     library_search: String,
     wifi_sync_server: Option<storage::WifiSyncServer>,
     wifi_sync_rx: Option<Receiver<Library>>,
     sync_notice: Option<String>,
     sync_replace_mode: bool,
     show_banned_tracks: bool,
-    settings_tab: SettingsTab,
+    settings_tab: Option<SettingsTab>,
+    account_prefs: storage::AccountPrefs,
+    sc_token_draft: String,
+    accounts_syncing: bool,
+    accounts_sync_status: Option<String>,
+    accounts_sync_rx: Option<Receiver<ytdlp::AccountSyncResult>>,
 
     // Offline track downloads & local folder
     track_dl_rx: Option<Receiver<TrackDownloadEvent>>,
@@ -546,6 +567,10 @@ impl KuroApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let has_bold_font = load_system_fonts(&cc.egui_ctx);
         let library = storage::load_library();
+        let account_prefs = storage::load_account_prefs();
+        ytdlp::set_global_cookies_file(account_prefs.cookies_file.clone());
+        ytdlp::set_global_sc_token(account_prefs.soundcloud_token.clone());
+        let sc_token_draft = account_prefs.soundcloud_token.clone().unwrap_or_default();
         let pal = M3Palette::for_library(&library.theme_preset, library.custom_accent);
         apply_m3_visuals(&cc.egui_ctx, &pal);
 
@@ -746,13 +771,24 @@ impl KuroApp {
             ytdlp_updating: false,
             ytdlp_update_status: None,
             ytdlp_update_rx: None,
+            kuro_latest_version: None,
+            kuro_update_available: false,
+            kuro_checking_update: false,
+            kuro_updating: false,
+            kuro_update_status: None,
+            kuro_update_rx: None,
             library_search: String::new(),
             wifi_sync_server: None,
             wifi_sync_rx: None,
             sync_notice: None,
             sync_replace_mode: false,
             show_banned_tracks: false,
-            settings_tab: SettingsTab::Audio,
+            settings_tab: None,
+            account_prefs,
+            sc_token_draft,
+            accounts_syncing: false,
+            accounts_sync_status: None,
+            accounts_sync_rx: None,
             track_dl_rx: None,
             active_download: None,
             active_dl_cancel: None,
@@ -765,6 +801,10 @@ impl KuroApp {
 
         app.refresh_local_downloads();
         app.start_ytdlp_check(true);
+        app.start_kuro_update_check(true);
+        if app.account_prefs.auto_sync_accounts {
+            app.start_accounts_sync(true);
+        }
 
         if !tools_ready {
             app.start_tool_download();
@@ -2465,6 +2505,89 @@ impl KuroApp {
         });
     }
 
+    fn start_kuro_update_check(&mut self, silent: bool) {
+        if self.kuro_checking_update || self.kuro_updating {
+            return;
+        }
+        self.kuro_checking_update = true;
+        if !silent {
+            self.kuro_update_status = Some("Checking GitHub releases...".to_string());
+        }
+        let proxy = ytdlp::get_global_proxy();
+        let (tx, rx) = mpsc::channel();
+        self.kuro_update_rx = Some(rx);
+        thread::spawn(move || {
+            let latest = downloader::check_latest_kuro_version(proxy.as_deref());
+            let _ = tx.send(KuroUpdateEvent::Checked { latest, silent });
+        });
+    }
+
+    fn start_kuro_self_update(&mut self) {
+        if self.kuro_updating {
+            return;
+        }
+        let Some(tag) = self.kuro_latest_version.clone() else {
+            self.start_kuro_update_check(false);
+            return;
+        };
+        self.kuro_updating = true;
+        self.kuro_update_status = Some(format!("Downloading Kuro {tag}..."));
+        let proxy = ytdlp::get_global_proxy();
+        let (tx, rx) = mpsc::channel();
+        self.kuro_update_rx = Some(rx);
+        thread::spawn(move || {
+            match downloader::download_and_apply_kuro_update(&tag, proxy.as_deref()) {
+                Ok(()) => {
+                    let _ = tx.send(KuroUpdateEvent::ReadyToRestart);
+                }
+                Err(e) => {
+                    let _ = tx.send(KuroUpdateEvent::Failed(e));
+                }
+            }
+        });
+    }
+
+    fn start_accounts_sync(&mut self, silent: bool) {
+        if self.accounts_syncing {
+            return;
+        }
+        let has_yt = self
+            .account_prefs
+            .cookies_file
+            .as_deref()
+            .is_some_and(|p| std::path::Path::new(p).is_file())
+            || self
+                .library
+                .cookies_browser
+                .as_deref()
+                .is_some_and(|b| !b.trim().is_empty())
+            || storage::data_dir().join("cookies.txt").is_file();
+        let has_sc = self
+            .account_prefs
+            .soundcloud_token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty());
+        if !has_yt && !has_sc {
+            if !silent {
+                self.accounts_sync_status =
+                    Some("Connect YouTube or SoundCloud first".to_string());
+            }
+            return;
+        }
+        self.accounts_syncing = true;
+        if !silent {
+            self.accounts_sync_status = Some("Syncing likes & playlists...".to_string());
+        }
+        let browser = self.library.cookies_browser.clone();
+        let include_playlists = self.account_prefs.sync_playlists;
+        let (tx, rx) = mpsc::channel();
+        self.accounts_sync_rx = Some(rx);
+        thread::spawn(move || {
+            let res = ytdlp::sync_accounts(browser.as_deref(), include_playlists);
+            let _ = tx.send(res);
+        });
+    }
+
     fn poll_background_tasks(&mut self, ctx: &egui::Context, now: f64) {
         let _ = self.thumbnails.poll(ctx);
 
@@ -2534,6 +2657,129 @@ impl KuroApp {
         }
         if deno_finished {
             self.deno_rx = None;
+        }
+
+        // Accounts auto-sync / manual sync results (merge newest-first, never wipe local library)
+        let mut acc_res: Option<ytdlp::AccountSyncResult> = None;
+        if let Some(rx) = &self.accounts_sync_rx {
+            if let Ok(r) = rx.try_recv() {
+                acc_res = Some(r);
+            }
+        }
+        if let Some(r) = acc_res {
+            self.accounts_sync_rx = None;
+            self.accounts_syncing = false;
+            let mut fav_added = 0usize;
+            let mut pl_added = 0usize;
+            let mut pl_trk_added = 0usize;
+
+            let mut existing_favs: HashSet<String> = self
+                .library
+                .favorites
+                .iter()
+                .map(|t| t.id.clone())
+                .collect();
+            let mut new_favs: Vec<Track> = Vec::new();
+            for t in r.yt_likes.into_iter().chain(r.sc_likes.into_iter()) {
+                if !t.id.is_empty() && existing_favs.insert(t.id.clone()) {
+                    new_favs.push(t);
+                }
+            }
+            if !new_favs.is_empty() {
+                fav_added = new_favs.len();
+                new_favs.extend(self.library.favorites.drain(..));
+                self.library.favorites = new_favs;
+            }
+
+            for inc_pl in r.yt_playlists.into_iter().chain(r.sc_playlists.into_iter()) {
+                let name = inc_pl.name.trim().to_string();
+                if name.is_empty() {
+                    continue;
+                }
+                if let Some(ex) = self
+                    .library
+                    .playlists
+                    .iter_mut()
+                    .find(|p| p.name.trim().eq_ignore_ascii_case(&name))
+                {
+                    let mut seen: HashSet<String> =
+                        ex.tracks.iter().map(|t| t.id.clone()).collect();
+                    let mut fresh: Vec<Track> = Vec::new();
+                    for t in inc_pl.tracks {
+                        if !t.id.is_empty() && seen.insert(t.id.clone()) {
+                            fresh.push(t);
+                        }
+                    }
+                    if !fresh.is_empty() {
+                        pl_trk_added += fresh.len();
+                        fresh.extend(ex.tracks.drain(..));
+                        ex.tracks = fresh;
+                    }
+                } else if !inc_pl.tracks.is_empty() {
+                    pl_added += 1;
+                    pl_trk_added += inc_pl.tracks.len();
+                    self.library.playlists.insert(
+                        0,
+                        crate::models::Playlist {
+                            name,
+                            tracks: inc_pl.tracks,
+                        },
+                    );
+                }
+            }
+
+            if fav_added > 0 || pl_added > 0 || pl_trk_added > 0 {
+                self.save_lib();
+            }
+            let mut summary = format!(
+                "Synced: +{fav_added} liked, +{pl_added} playlists (+{pl_trk_added} tracks)"
+            );
+            if !r.notes.is_empty() {
+                summary.push_str(&format!(" | {}", r.notes.join("; ")));
+            }
+            self.accounts_sync_status = Some(summary);
+        }
+
+        // Kuro GitHub release check & self-update events
+        let mut kuro_upd_evt: Option<KuroUpdateEvent> = None;
+        if let Some(rx) = &self.kuro_update_rx {
+            if let Ok(e) = rx.try_recv() {
+                kuro_upd_evt = Some(e);
+            }
+        }
+        if let Some(e) = kuro_upd_evt {
+            self.kuro_update_rx = None;
+            match e {
+                KuroUpdateEvent::Checked { latest, silent } => {
+                    self.kuro_checking_update = false;
+                    match latest {
+                        Ok(tag) => {
+                            let newer =
+                                downloader::is_newer_kuro_version(downloader::KURO_VERSION, &tag);
+                            self.kuro_latest_version = Some(tag.clone());
+                            self.kuro_update_available = newer;
+                            self.kuro_update_status = Some(if newer {
+                                format!("Update available: v{} -> {tag}", downloader::KURO_VERSION)
+                            } else {
+                                "Up to date".to_string()
+                            });
+                        }
+                        Err(err) => {
+                            if !silent {
+                                self.kuro_update_status = Some(format!("Check failed: {err}"));
+                            }
+                        }
+                    }
+                }
+                KuroUpdateEvent::ReadyToRestart => {
+                    self.kuro_updating = false;
+                    std::process::exit(0);
+                }
+                KuroUpdateEvent::Failed(err) => {
+                    self.kuro_updating = false;
+                    self.kuro_update_status = Some(format!("Update failed: {err}"));
+                }
+            }
         }
 
         // yt-dlp version check & auto-update events
@@ -5107,6 +5353,19 @@ impl KuroApp {
                             if on_set {
                                 active_item_rect = Some(set_rect);
                             }
+                            if self.kuro_update_available {
+                                let badge_center = pos2(set_rect.right() - 7.0, set_rect.top() + 7.0);
+                                let red = Color32::from_rgb(235, 52, 52);
+                                let p = ui.painter();
+                                p.circle_filled(badge_center, 6.5, red);
+                                p.text(
+                                    badge_center,
+                                    Align2::CENTER_CENTER,
+                                    "!",
+                                    FontId::monospace(9.5),
+                                    Color32::WHITE,
+                                );
+                            }
                             if set_click {
                                 self.set_nav(NavView::Settings, now);
                             }
@@ -7332,58 +7591,393 @@ impl KuroApp {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 12.0;
 
-                // Header + Category Tabs: AUDIO | APPEARANCE | SYNC | NETWORK | OTHER
+                // Header bar: "< Settings" or "< Category"
                 glass_card_frame(20, Margin::same(16), &pal).show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                    ui.horizontal(|ui| {
+                        if let Some(tab) = self.settings_tab {
+                            if m3_button(ui, "< BACK", M3BtnStyle::Tonal, 32.0, &pal) {
+                                self.settings_tab = None;
+                            }
+                            ui.add_space(10.0);
+                            let title = match tab {
+                                SettingsTab::Accounts => "Accounts",
+                                SettingsTab::Audio => "Audio",
+                                SettingsTab::Appearance => "Appearance",
+                                SettingsTab::Sync => "Sync",
+                                SettingsTab::Network => "Network",
+                                SettingsTab::Other => "Other",
+                            };
+                            ui.label(
+                                RichText::new(title)
+                                    .font(FontId::monospace(18.0))
+                                    .color(pal.on_surface),
+                            );
+                        } else {
                             let (box_rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(52.0), Sense::hover());
+                                ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
                             let p = ui.painter();
-                            p.rect_filled(box_rect, CornerRadius::same(16), pal.secondary_container);
+                            p.rect_filled(box_rect, CornerRadius::same(12), pal.secondary_container);
                             paint_gear_icon(
                                 p,
                                 box_rect.center(),
-                                13.0,
+                                10.5,
                                 pal.on_secondary_container,
                             );
-                            ui.add_space(12.0);
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new("Settings")
+                                    .font(FontId::monospace(18.0))
+                                    .color(pal.on_surface),
+                            );
+                        }
+                    });
+                });
+
+                // Category Hub list (matches mobile reference)
+                if self.settings_tab.is_none() {
+                    let red = Color32::from_rgb(235, 52, 52);
+                    let mut picked: Option<SettingsTab> = None;
+                    let draw_row = |ui: &mut Ui, label: &str, tab: SettingsTab, badge: bool| -> bool {
+                        let width = ui.available_width().max(120.0);
+                        let (rect, resp) =
+                            ui.allocate_exact_size(vec2(width, 48.0), Sense::click());
+                        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                        let p = ui.painter();
+                        p.rect_filled(
+                            rect,
+                            CornerRadius::same(2),
+                            if resp.hovered() {
+                                pal.surface_highest
+                            } else {
+                                pal.surface_container
+                            },
+                        );
+                        p.rect_stroke(
+                            rect,
+                            CornerRadius::same(2),
+                            Stroke::new(1.0_f32, HAIRLINE),
+                            StrokeKind::Inside,
+                        );
+                        p.text(
+                            pos2(rect.left() + 18.0, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            label,
+                            FontId::proportional(14.5),
+                            pal.on_surface,
+                        );
+                        if badge {
+                            let bc = pos2(rect.right() - 42.0, rect.center().y);
+                            p.circle_filled(bc, 8.0, red);
+                            p.text(
+                                bc,
+                                Align2::CENTER_CENTER,
+                                "!",
+                                FontId::monospace(10.5),
+                                Color32::WHITE,
+                            );
+                        }
+                        p.text(
+                            pos2(rect.right() - 18.0, rect.center().y),
+                            Align2::RIGHT_CENTER,
+                            ">",
+                            FontId::monospace(15.0),
+                            pal.text_dim,
+                        );
+                        let _ = tab;
+                        resp.clicked()
+                    };
+
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("GENERAL")
+                            .font(FontId::monospace(10.5))
+                            .color(pal.text_dim),
+                    );
+                    for (tab, label) in [
+                        (SettingsTab::Accounts, "Accounts"),
+                        (SettingsTab::Audio, "Audio"),
+                        (SettingsTab::Appearance, "Appearance"),
+                    ] {
+                        if draw_row(ui, label, tab, false) {
+                            picked = Some(tab);
+                        }
+                    }
+
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("DATA & SYSTEM")
+                            .font(FontId::monospace(10.5))
+                            .color(pal.text_dim),
+                    );
+                    for (tab, label) in [
+                        (SettingsTab::Sync, "Sync"),
+                        (SettingsTab::Network, "Network"),
+                        (SettingsTab::Other, "Other"),
+                    ] {
+                        let show_badge = tab == SettingsTab::Other && self.kuro_update_available;
+                        if draw_row(ui, label, tab, show_badge) {
+                            picked = Some(tab);
+                        }
+                    }
+                    if let Some(t) = picked {
+                        self.settings_tab = Some(t);
+                    }
+                }
+
+                // Accounts (YouTube & SoundCloud local login + library auto-sync)
+                if self.settings_tab == Some(SettingsTab::Accounts) {
+                    // YouTube Card
+                    glass_card_frame(2, Margin::same(18), &pal).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 10.0;
+                        let yt_file_ok = self
+                            .account_prefs
+                            .cookies_file
+                            .as_deref()
+                            .is_some_and(|p| std::path::Path::new(p).is_file());
+                        let yt_browser = self
+                            .library
+                            .cookies_browser
+                            .clone()
+                            .unwrap_or_default();
+                        let yt_connected = yt_file_ok || !yt_browser.is_empty();
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("YOUTUBE ACCOUNT")
+                                    .font(FontId::monospace(12.5))
+                                    .color(pal.on_surface),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(
-                                    RichText::new("SETTINGS")
-                                        .font(FontId::monospace(18.0))
-                                        .color(pal.on_surface),
-                                );
-                                ui.label(
-                                    RichText::new("Audio, appearance, sync, network & tools")
-                                        .size(12.0)
-                                        .color(pal.on_surface_variant),
+                                    RichText::new(if yt_connected {
+                                        "CONNECTED"
+                                    } else {
+                                        "NOT CONNECTED"
+                                    })
+                                    .font(FontId::monospace(10.5))
+                                    .color(if yt_connected { pal.primary } else { pal.text_dim }),
                                 );
                             });
                         });
-                        ui.add_space(12.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                            for (tab, label) in [
-                                (SettingsTab::Audio, "AUDIO"),
-                                (SettingsTab::Appearance, "APPEARANCE"),
-                                (SettingsTab::Sync, "SYNC"),
-                                (SettingsTab::Network, "NETWORK"),
-                                (SettingsTab::Other, "OTHER"),
-                            ] {
-                                let style = if self.settings_tab == tab {
-                                    M3BtnStyle::Filled
-                                } else {
-                                    M3BtnStyle::Tonal
-                                };
-                                if m3_button(ui, label, style, 30.0, &pal) {
-                                    self.settings_tab = tab;
+                        ui.label(
+                            RichText::new(
+                                "Fixes LOGIN_REQUIRED and syncs your Liked Videos & Playlists. Stored locally only.",
+                            )
+                            .size(11.5)
+                            .color(pal.text_dim),
+                        );
+
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Browser:")
+                                    .size(12.0)
+                                    .color(pal.on_surface_variant),
+                            );
+                            let current_label = ytdlp::COOKIE_BROWSERS
+                                .iter()
+                                .find(|(k, _)| *k == yt_browser.as_str())
+                                .map(|(_, l)| *l)
+                                .unwrap_or("Off");
+                            let mut changed_to: Option<Option<String>> = None;
+                            egui::ComboBox::from_id_salt("cookies_browser_accounts")
+                                .width(130.0)
+                                .selected_text(RichText::new(current_label).size(12.0))
+                                .show_ui(ui, |ui| {
+                                    for &(key, label) in ytdlp::COOKIE_BROWSERS {
+                                        let selected = key == yt_browser.as_str();
+                                        if ui
+                                            .selectable_label(
+                                                selected,
+                                                RichText::new(label).size(12.0),
+                                            )
+                                            .clicked()
+                                            && !selected
+                                        {
+                                            changed_to = Some(if key.is_empty() {
+                                                None
+                                            } else {
+                                                Some(key.to_string())
+                                            });
+                                        }
+                                    }
+                                });
+                            if let Some(new_val) = changed_to {
+                                self.library.cookies_browser = new_val;
+                                self.save_lib();
+                            }
+                        });
+
+                        ui.horizontal(|ui| {
+                            if m3_button(ui, "IMPORT COOKIES.TXT", M3BtnStyle::Tonal, 28.0, &pal) {
+                                if let Some(path) = storage::pick_cookies_txt_file() {
+                                    let pstr = path.to_string_lossy().to_string();
+                                    self.account_prefs.cookies_file = Some(pstr.clone());
+                                    ytdlp::set_global_cookies_file(Some(pstr));
+                                    let _ = storage::save_account_prefs(&self.account_prefs);
+                                    self.status_text = "YouTube cookies.txt loaded".to_string();
                                 }
+                            }
+                            if self.account_prefs.cookies_file.is_some()
+                                && m3_button(ui, "CLEAR FILE", M3BtnStyle::Text, 28.0, &pal)
+                            {
+                                self.account_prefs.cookies_file = None;
+                                ytdlp::set_global_cookies_file(None);
+                                let _ = storage::save_account_prefs(&self.account_prefs);
+                            }
+                        });
+                        if let Some(ref p) = self.account_prefs.cookies_file {
+                            ui.label(
+                                RichText::new(format!("File: {p}"))
+                                    .font(FontId::monospace(10.0))
+                                    .color(pal.text_dim),
+                            );
+                        }
+                    });
+
+                    // SoundCloud Card
+                    glass_card_frame(2, Margin::same(18), &pal).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 10.0;
+                        let sc_connected = self
+                            .account_prefs
+                            .soundcloud_token
+                            .as_deref()
+                            .is_some_and(|t| !t.trim().is_empty());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("SOUNDCLOUD ACCOUNT")
+                                    .font(FontId::monospace(12.5))
+                                    .color(pal.on_surface),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(if sc_connected {
+                                        "CONNECTED"
+                                    } else {
+                                        "NOT CONNECTED"
+                                    })
+                                    .font(FontId::monospace(10.5))
+                                    .color(if sc_connected { pal.primary } else { pal.text_dim }),
+                                );
+                            });
+                        });
+                        ui.label(
+                            RichText::new(
+                                "Paste oauth_token cookie from soundcloud.com (DevTools -> Application -> Cookies).",
+                            )
+                            .size(11.5)
+                            .color(pal.text_dim),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.sc_token_draft)
+                                    .password(true)
+                                    .desired_width((ui.available_width() - 150.0).max(160.0))
+                                    .hint_text("oauth_token..."),
+                            );
+                            if m3_button(ui, "SAVE", M3BtnStyle::Filled, 28.0, &pal) {
+                                let clean = self
+                                    .sc_token_draft
+                                    .trim()
+                                    .trim_start_matches("OAuth ")
+                                    .trim()
+                                    .to_string();
+                                self.account_prefs.soundcloud_token = if clean.is_empty() {
+                                    None
+                                } else {
+                                    Some(clean.clone())
+                                };
+                                ytdlp::set_global_sc_token(
+                                    self.account_prefs.soundcloud_token.clone(),
+                                );
+                                let _ = storage::save_account_prefs(&self.account_prefs);
+                                self.status_text = if clean.is_empty() {
+                                    "SoundCloud token cleared".to_string()
+                                } else {
+                                    "SoundCloud connected".to_string()
+                                };
+                            }
+                            if sc_connected
+                                && m3_button(ui, "CLEAR", M3BtnStyle::Text, 28.0, &pal)
+                            {
+                                self.sc_token_draft.clear();
+                                self.account_prefs.soundcloud_token = None;
+                                ytdlp::set_global_sc_token(None);
+                                let _ = storage::save_account_prefs(&self.account_prefs);
                             }
                         });
                     });
 
+                    // Sync Card
+                    glass_card_frame(2, Margin::same(18), &pal).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 10.0;
+                        ui.label(
+                            RichText::new("ACCOUNT LIBRARY SYNC")
+                                .font(FontId::monospace(12.5))
+                                .color(pal.on_surface),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Auto-sync likes & playlists on startup")
+                                    .size(12.0)
+                                    .color(pal.on_surface),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if m3_switch(
+                                    ui,
+                                    "auto_sync_accounts_sw",
+                                    self.account_prefs.auto_sync_accounts,
+                                    &pal,
+                                ) {
+                                    self.account_prefs.auto_sync_accounts =
+                                        !self.account_prefs.auto_sync_accounts;
+                                    let _ = storage::save_account_prefs(&self.account_prefs);
+                                }
+                            });
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Import playlists (prefixed [YT] / [SC])")
+                                    .size(12.0)
+                                    .color(pal.on_surface),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if m3_switch(
+                                    ui,
+                                    "sync_playlists_sw",
+                                    self.account_prefs.sync_playlists,
+                                    &pal,
+                                ) {
+                                    self.account_prefs.sync_playlists =
+                                        !self.account_prefs.sync_playlists;
+                                    let _ = storage::save_account_prefs(&self.account_prefs);
+                                }
+                            });
+                        });
+                        ui.horizontal(|ui| {
+                            let label = if self.accounts_syncing {
+                                "SYNCING..."
+                            } else {
+                                "SYNC NOW"
+                            };
+                            if !self.accounts_syncing
+                                && m3_button(ui, label, M3BtnStyle::Filled, 30.0, &pal)
+                            {
+                                self.start_accounts_sync(false);
+                            } else if self.accounts_syncing {
+                                let _ = m3_button(ui, label, M3BtnStyle::Tonal, 30.0, &pal);
+                            }
+                        });
+                        if let Some(ref st) = self.accounts_sync_status {
+                            ui.label(
+                                RichText::new(st)
+                                    .font(FontId::monospace(11.0))
+                                    .color(pal.text_dim),
+                            );
+                        }
+                    });
+                }
+
                 // Appearance (Nothing / Brutalist OLED)
-                if self.settings_tab == SettingsTab::Appearance {
+                if self.settings_tab == Some(SettingsTab::Appearance) {
                 glass_card_frame(2, Margin::same(18), &pal).show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 12.0;
                         ui.label(
@@ -7530,7 +8124,7 @@ impl KuroApp {
                 }
 
                 // Runtime (Portable Deno JS Runtime) — under OTHER
-                if self.settings_tab == SettingsTab::Other {
+                if self.settings_tab == Some(SettingsTab::Other) {
                 glass_card_frame(2, Margin::same(18), &pal).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 10.0;
                     ui.label(
@@ -7671,6 +8265,89 @@ impl KuroApp {
                     }
                 });
 
+                // Kuro GitHub Self-Updater — under OTHER
+                glass_card_frame(2, Margin::same(18), &pal).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    let mut do_kuro_check = false;
+                    let mut do_kuro_update = false;
+                    let upd_avail = self.kuro_update_available;
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("KURO UPDATER")
+                                        .font(FontId::monospace(12.5))
+                                        .color(pal.on_surface),
+                                );
+                                if upd_avail {
+                                    ui.label(
+                                        RichText::new("!")
+                                            .font(FontId::monospace(12.5))
+                                            .color(Color32::from_rgb(235, 52, 52)),
+                                    );
+                                }
+                            });
+                            let ver_line = match &self.kuro_latest_version {
+                                Some(lat) if upd_avail => {
+                                    format!("Installed: v{} · Latest: {lat}", downloader::KURO_VERSION)
+                                }
+                                Some(lat) => {
+                                    format!("Installed: v{} (latest: {lat})", downloader::KURO_VERSION)
+                                }
+                                None => format!("Installed: v{}", downloader::KURO_VERSION),
+                            };
+                            ui.label(
+                                RichText::new(ver_line)
+                                    .font(FontId::monospace(10.5))
+                                    .color(if upd_avail {
+                                        Color32::from_rgb(235, 52, 52)
+                                    } else {
+                                        pal.on_surface_variant
+                                    }),
+                            );
+                            if let Some(st) = &self.kuro_update_status {
+                                ui.label(
+                                    RichText::new(st)
+                                        .font(FontId::monospace(10.0))
+                                        .color(pal.text_dim),
+                                );
+                            }
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if self.kuro_updating {
+                                ui.label(
+                                    RichText::new("UPDATING...")
+                                        .font(FontId::monospace(10.0))
+                                        .color(pal.primary),
+                                );
+                            } else if self.kuro_checking_update {
+                                ui.label(
+                                    RichText::new("CHECKING...")
+                                        .font(FontId::monospace(10.0))
+                                        .color(pal.on_surface_variant),
+                                );
+                            } else {
+                                if upd_avail
+                                    && m3_button(ui, "UPDATE NOW", M3BtnStyle::Filled, 28.0, &pal)
+                                {
+                                    do_kuro_update = true;
+                                }
+                                if m3_button(ui, "CHECK", M3BtnStyle::Tonal, 28.0, &pal) {
+                                    do_kuro_check = true;
+                                }
+                            }
+                        });
+                    });
+                    if do_kuro_check {
+                        self.start_kuro_update_check(false);
+                    }
+                    if do_kuro_update {
+                        self.start_kuro_self_update();
+                    }
+                });
+
                 // yt-dlp Auto-Update & Version Check — under OTHER
                 glass_card_frame(2, Margin::same(18), &pal).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
@@ -7748,7 +8425,7 @@ impl KuroApp {
                 }
 
                 // Audio & Recommendations (Loudness Normalize, Transitions, Discovery Balance)
-                if self.settings_tab == SettingsTab::Audio {
+                if self.settings_tab == Some(SettingsTab::Audio) {
                 glass_card_frame(20, Margin::same(18), &pal).show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 12.0;
                         ui.label(
@@ -7919,7 +8596,7 @@ impl KuroApp {
                 }
 
                 // Network (Proxy & Browser Cookies)
-                if self.settings_tab == SettingsTab::Network {
+                if self.settings_tab == Some(SettingsTab::Network) {
                 glass_card_frame(20, Margin::same(18), &pal).show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 10.0;
                         ui.horizontal(|ui| {
@@ -8092,7 +8769,7 @@ impl KuroApp {
                 }
 
                 // Library & Android Sync
-                if self.settings_tab == SettingsTab::Sync {
+                if self.settings_tab == Some(SettingsTab::Sync) {
                 glass_card_frame(2, Margin::same(18), &pal).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 10.0;
                     ui.label(
@@ -8294,7 +8971,7 @@ impl KuroApp {
                 }
 
                 // Banned Tracks (Unban manager)
-                if self.settings_tab == SettingsTab::Other {
+                if self.settings_tab == Some(SettingsTab::Other) {
                 glass_card_frame(2, Margin::same(18), &pal).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
                     let ban_count = self.library.disliked_ids.len();

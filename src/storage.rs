@@ -413,6 +413,81 @@ pub fn pick_library_json_file() -> Option<PathBuf> {
     None
 }
 
+/// Local device-only account credentials (never exported into `library.json` or Wi-Fi Sync!).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AccountPrefs {
+    #[serde(default)]
+    pub cookies_file: Option<String>,
+    #[serde(default)]
+    pub soundcloud_token: Option<String>,
+    #[serde(default = "default_true_acc")]
+    pub auto_sync_accounts: bool,
+    #[serde(default)]
+    pub sync_playlists: bool,
+}
+
+fn default_true_acc() -> bool {
+    false
+}
+
+impl Default for AccountPrefs {
+    fn default() -> Self {
+        Self {
+            cookies_file: None,
+            soundcloud_token: None,
+            auto_sync_accounts: false,
+            sync_playlists: false,
+        }
+    }
+}
+
+pub fn accounts_path() -> PathBuf {
+    data_dir().join("accounts.json")
+}
+
+pub fn load_account_prefs() -> AccountPrefs {
+    let p = accounts_path();
+    let Ok(raw) = fs::read_to_string(&p) else {
+        return AccountPrefs::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+pub fn save_account_prefs(prefs: &AccountPrefs) -> Result<(), String> {
+    let dir = data_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create data dir: {e}"))?;
+    let json = serde_json::to_string_pretty(prefs)
+        .map_err(|e| format!("Failed to serialize accounts.json: {e}"))?;
+    fs::write(accounts_path(), json).map_err(|e| format!("Failed to save accounts.json: {e}"))
+}
+
+#[cfg(windows)]
+pub fn pick_cookies_txt_file() -> Option<PathBuf> {
+    let ps = "Add-Type -AssemblyName System.Windows.Forms; \
+              $dlg = New-Object System.Windows.Forms.OpenFileDialog; \
+              $dlg.Filter = 'Netscape Cookies (*.txt)|*.txt|All Files (*.*)|*.*'; \
+              $dlg.Title = 'Import YouTube cookies.txt'; \
+              if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.FileName }";
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-STA", "-Command", ps])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    let out = cmd.output().ok()?;
+    let path_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if path_str.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(path_str))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn pick_cookies_txt_file() -> Option<PathBuf> {
+    None
+}
+
 /// Detects the machine's real physical LAN IPv4 address for Wi-Fi sync with Kuro Android,
 /// avoiding virtual/VPN TUN adapters (Happ, sing-box, wintun, vEthernet, etc.).
 pub fn local_lan_ip() -> String {

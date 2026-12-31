@@ -222,6 +222,182 @@ pub fn update_ytdlp(proxy: Option<&str>) -> Result<String, String> {
     Ok(get_ytdlp_version().unwrap_or_else(|| "updated".to_string()))
 }
 
+pub const KURO_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Parses a semver-like tag (`"v2.6.8"` or `"2.6.8"`) into `(major, minor, patch)`.
+pub fn parse_semver(tag: &str) -> Option<(u32, u32, u32)> {
+    let clean = tag.trim().trim_start_matches('v').trim_start_matches('V');
+    let mut parts = clean.split(['.', '-', '+']);
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    Some((major, minor, patch))
+}
+
+pub fn is_newer_kuro_version(current: &str, latest: &str) -> bool {
+    match (parse_semver(current), parse_semver(latest)) {
+        (Some(c), Some(l)) => l > c,
+        _ => {
+            let c = current.trim().trim_start_matches('v').trim_start_matches('V');
+            let l = latest.trim().trim_start_matches('v').trim_start_matches('V');
+            !l.is_empty() && l != c
+        }
+    }
+}
+
+/// Checks `AtomaSYASYA/Kuro` latest GitHub release tag via zero-rate-limit HTTP redirect.
+pub fn check_latest_kuro_version(proxy: Option<&str>) -> Result<String, String> {
+    let mut cmd = Command::new("curl.exe");
+    cmd.args([
+        "-sI",
+        "--max-time",
+        "12",
+        "-H",
+        &format!("User-Agent: {USER_AGENT}"),
+    ]);
+    if let Some(p) = proxy.filter(|s| !s.trim().is_empty()) {
+        cmd.args(["-x", p]);
+    }
+    cmd.arg("https://github.com/AtomaSYASYA/Kuro/releases/latest")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed to run curl.exe: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "Failed to reach GitHub".to_string()
+        } else {
+            err
+        });
+    }
+    let headers = String::from_utf8_lossy(&out.stdout);
+    for line in headers.lines() {
+        if let Some(rest) = line
+            .strip_prefix("location:")
+            .or_else(|| line.strip_prefix("Location:"))
+        {
+            let loc = rest.trim();
+            if let Some(tag) = loc
+                .rsplit("/tag/")
+                .next()
+                .filter(|s| !s.is_empty() && *s != loc && !s.contains('/'))
+            {
+                return Ok(tag.trim().to_string());
+            }
+        }
+    }
+    Err("No release tag found".to_string())
+}
+
+/// Downloads `Kuro-portable.zip` for `tag`, extracts `kuro.exe`, schedules safe self-replace
+/// via a tiny detached `%TEMP%\kuro-apply-update.cmd` (preserving `data/` and `bin/`), and relaunches.
+pub fn download_and_apply_kuro_update(tag: &str, proxy: Option<&str>) -> Result<(), String> {
+    let url = format!(
+        "https://github.com/AtomaSYASYA/Kuro/releases/download/{tag}/Kuro-portable.zip"
+    );
+    let temp_dir = std::env::temp_dir();
+    let zip_path = temp_dir.join("kuro-update.zip");
+    let extract_dir = temp_dir.join("kuro-update-extract");
+    let _ = fs::remove_file(&zip_path);
+    let _ = fs::remove_dir_all(&extract_dir);
+
+    let mut dl = Command::new("curl.exe");
+    dl.args([
+        "-fSL",
+        "--max-time",
+        "180",
+        "-H",
+        &format!("User-Agent: {USER_AGENT}"),
+    ]);
+    if let Some(p) = proxy.filter(|s| !s.trim().is_empty()) {
+        dl.args(["-x", p]);
+    }
+    dl.arg("-o")
+        .arg(&zip_path)
+        .arg(&url)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::null());
+    #[cfg(windows)]
+    dl.creation_flags(CREATE_NO_WINDOW);
+
+    let out = dl
+        .output()
+        .map_err(|e| format!("Failed to spawn curl.exe: {e}"))?;
+    if !out.status.success() {
+        let _ = fs::remove_file(&zip_path);
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "Failed to download Kuro-portable.zip".to_string()
+        } else {
+            err
+        });
+    }
+    let size = fs::metadata(&zip_path).map(|m| m.len()).unwrap_or(0);
+    if size < 1024 * 1024 {
+        let _ = fs::remove_file(&zip_path);
+        return Err(format!("Downloaded zip too small ({size} bytes)"));
+    }
+
+    let ps_cmd = format!(
+        "Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
+        zip_path.to_string_lossy().replace('\'', "''"),
+        extract_dir.to_string_lossy().replace('\'', "''")
+    );
+    let mut unzip = Command::new("powershell.exe");
+    unzip
+        .args(["-NoProfile", "-Command", &ps_cmd])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::null());
+    #[cfg(windows)]
+    unzip.creation_flags(CREATE_NO_WINDOW);
+    let uout = unzip
+        .output()
+        .map_err(|e| format!("Failed to extract update: {e}"))?;
+    if !uout.status.success() {
+        return Err("Failed to extract Kuro-portable.zip".to_string());
+    }
+
+    let new_exe = extract_dir.join("kuro.exe");
+    if !new_exe.is_file() {
+        return Err("kuro.exe missing inside update archive".to_string());
+    }
+
+    let current_exe = std::env::current_exe()
+        .map_err(|e| format!("Failed to locate current kuro.exe: {e}"))?;
+    let bat_path = temp_dir.join("kuro-apply-update.cmd");
+    let script = format!(
+        "@echo off\r\nping 127.0.0.1 -n 3 > nul\r\ncopy /Y \"{}\" \"{}\"\r\nstart \"\" \"{}\"\r\ndel /Q \"{}\"\r\nrmdir /S /Q \"{}\"\r\n",
+        new_exe.to_string_lossy(),
+        current_exe.to_string_lossy(),
+        current_exe.to_string_lossy(),
+        zip_path.to_string_lossy(),
+        extract_dir.to_string_lossy(),
+    );
+    fs::write(&bat_path, script).map_err(|e| format!("Failed to write update script: {e}"))?;
+
+    let mut runner = Command::new("cmd.exe");
+    runner
+        .args(["/C", &bat_path.to_string_lossy()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    runner.creation_flags(CREATE_NO_WINDOW);
+    runner
+        .spawn()
+        .map_err(|e| format!("Failed to launch update helper: {e}"))?;
+
+    Ok(())
+}
+
 pub fn find_existing_mpv() -> Option<PathBuf> {
     find_tool("mpv.exe")
 }
