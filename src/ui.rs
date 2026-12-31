@@ -6414,11 +6414,23 @@ impl KuroApp {
                 let mut action_load_more_radio = false;
 
                 if self.np_fullscreen_mode {
+                    // Smooth event-driven collapse/expand transition (0% idle CPU)
+                    let fs_raw = if anim {
+                        ui.ctx().animate_bool_with_time(
+                            Id::new("np_fs_anim"),
+                            true,
+                            0.24,
+                        )
+                    } else {
+                        1.0
+                    };
+                    let fs_t = 1.0 - (1.0 - fs_raw).powi(3);
+                    let slide_x = (1.0 - fs_t) * -34.0;
                     // Full-screen centered phone-like Now Playing view (no queue column)
                     let content_w = (avail_w * 0.56).clamp(320.0, 480.0);
                     let art_side = (body_h * 0.40).clamp(170.0, 300.0);
                     let stack_est = art_side + 290.0;
-                    let top_pad = ((body_h - stack_est) * 0.42).max(16.0) + cascade_y * 0.4;
+                    let top_pad = ((body_h - stack_est) * 0.42).max(16.0) + cascade_y * 0.4 + (1.0 - fs_t) * 10.0;
 
                     ui.allocate_ui_with_layout(
                         vec2(avail_w, body_h),
@@ -6428,12 +6440,13 @@ impl KuroApp {
                             ui.add_space(top_pad);
 
                             // Centered cover art with brackets + fade/zoom switch animation
-                            let (art_rect, _) =
+                            let (raw_art_rect, _) =
                                 ui.allocate_exact_size(Vec2::splat(art_side), Sense::hover());
-                            let alpha = self.thumb_alpha(&track.id, now);
+                            let art_rect = raw_art_rect.translate(vec2(slide_x, 0.0));
+                            let alpha = self.thumb_alpha(&track.id, now) * (0.35 + 0.65 * fs_t);
                             let eased_a = 1.0 - (1.0 - alpha).powi(3);
-                            let anim_art_rect = if anim && eased_a < 0.999 {
-                                art_rect.shrink((1.0 - eased_a) * (art_side * 0.04))
+                            let anim_art_rect = if anim && (eased_a < 0.999 || fs_t < 0.999) {
+                                art_rect.shrink((1.0 - eased_a.min(fs_t)) * (art_side * 0.04))
                             } else {
                                 art_rect
                             };
@@ -6726,151 +6739,206 @@ impl KuroApp {
 
                             ui.add_space(12.0);
 
-                            // Centered Quick Action Row
+                            // Strictly Centered Borderless/Backgroundless Quick Action Row
                             let is_fav = self.library.is_favorite(&track.id);
                             let is_disliked = self.library.is_disliked(&track.id);
                             let dl_state = self.download_state(&track.id);
                             let dl_done = matches!(dl_state, TrackDownloadState::Downloaded);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                if np_icon_pill(
-                                    ui,
-                                    "np_fs_like",
-                                    if is_fav { "Remove from Favorites" } else { "Add to Favorites" },
-                                    is_fav,
-                                    false,
-                                    &pal,
-                                    anim,
-                                    |p, c, fg| paint_heart(p, c, 6.2, is_fav, if is_fav { pal.primary } else { fg }),
-                                ) {
-                                    action_like = true;
-                                }
-                                if np_icon_pill(
-                                    ui,
-                                    "np_fs_dis",
-                                    "Dislike (Ban)",
-                                    is_disliked,
-                                    true,
-                                    &pal,
-                                    anim,
-                                    |p, c, fg| paint_dislike_icon(p, c, 6.0, fg),
-                                ) {
-                                    action_dislike = true;
-                                }
-                                if np_icon_pill(
-                                    ui,
-                                    "np_fs_rad",
-                                    "Start Radio",
-                                    self.library.autoplay,
-                                    false,
-                                    &pal,
-                                    anim,
-                                    |p, c, fg| paint_infinity(p, c, 6.2, if self.library.autoplay { pal.primary } else { fg }),
-                                ) {
-                                    action_radio = true;
-                                }
-                                if np_icon_pill(
-                                    ui,
-                                    "np_fs_dl",
-                                    if dl_done { "Downloaded" } else { "Download offline" },
-                                    dl_done,
-                                    false,
-                                    &pal,
-                                    anim,
-                                    |p, c, fg| {
-                                        if dl_done {
-                                            paint_check_circle(p, c, 6.2, pal.success);
+                            let (act_rect, _) =
+                                ui.allocate_exact_size(vec2(content_w, 34.0), Sense::hover());
+                            let act_step = 42.0;
+                            let act_count = 6.0;
+                            let act_start_x =
+                                act_rect.center().x - act_step * (act_count - 1.0) * 0.5;
+                            let act_cy = act_rect.center().y;
+                            let draw_bare_action = |ui: &mut Ui,
+                                                    idx: usize,
+                                                    id: &str,
+                                                    tip: &str,
+                                                    paint: &dyn Fn(&egui::Painter, egui::Pos2, Color32)|
+                             -> bool {
+                                let r = Rect::from_center_size(
+                                    pos2(act_start_x + idx as f32 * act_step, act_cy),
+                                    Vec2::splat(30.0),
+                                );
+                                let resp = ui
+                                    .interact(r, Id::new(id), Sense::click())
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text(tip);
+                                let ht = if anim {
+                                    ui.ctx().animate_bool_with_time(
+                                        resp.id.with("bh"),
+                                        resp.hovered(),
+                                        0.10,
+                                    )
+                                } else if resp.hovered() {
+                                    1.0
+                                } else {
+                                    0.0
+                                };
+                                let pt = if anim {
+                                    ui.ctx().animate_bool_with_time(
+                                        resp.id.with("bp"),
+                                        resp.is_pointer_button_down_on(),
+                                        0.06,
+                                    )
+                                } else {
+                                    0.0
+                                };
+                                let fg = lerp_c(pal.on_surface_variant, pal.on_surface, ht);
+                                let c = pos2(r.center().x, r.center().y + pt * 0.8);
+                                paint(ui.painter(), c, fg);
+                                resp.clicked()
+                            };
+
+                            if draw_bare_action(
+                                ui,
+                                0,
+                                "np_fs_like",
+                                if is_fav {
+                                    "Remove from Favorites"
+                                } else {
+                                    "Add to Favorites"
+                                },
+                                &|p, c, fg| {
+                                    paint_heart(
+                                        p,
+                                        c,
+                                        6.6,
+                                        is_fav,
+                                        if is_fav { pal.primary } else { fg },
+                                    );
+                                },
+                            ) {
+                                action_like = true;
+                            }
+                            if draw_bare_action(
+                                ui,
+                                1,
+                                "np_fs_dis",
+                                "Dislike (Ban)",
+                                &|p, c, fg| {
+                                    paint_dislike_icon(
+                                        p,
+                                        c,
+                                        6.3,
+                                        if is_disliked { pal.error } else { fg },
+                                    );
+                                },
+                            ) {
+                                action_dislike = true;
+                            }
+                            if draw_bare_action(
+                                ui,
+                                2,
+                                "np_fs_rad",
+                                "Start Radio",
+                                &|p, c, fg| {
+                                    paint_infinity(
+                                        p,
+                                        c,
+                                        6.6,
+                                        if self.library.autoplay {
+                                            pal.primary
                                         } else {
-                                            paint_download_icon(p, c, 6.0, fg);
-                                        }
-                                    },
-                                ) && !dl_done
-                                {
-                                    action_download = true;
-                                }
-                                if np_icon_pill(
-                                    ui,
-                                    "np_fs_pl",
-                                    "Add to Playlist",
-                                    false,
-                                    false,
-                                    &pal,
-                                    anim,
-                                    |p, c, fg| paint_plus(p, c, 5.8, fg),
-                                ) {
-                                    action_playlist = true;
-                                }
-                                if np_icon_pill(
-                                    ui,
-                                    "np_fs_fx",
-                                    "Audio FX",
-                                    self.audio_fx.is_active(),
-                                    false,
-                                    &pal,
-                                    anim,
-                                    |p, c, fg| {
-                                        p.text(
-                                            c,
-                                            Align2::CENTER_CENTER,
-                                            "FX",
-                                            FontId::monospace(9.5),
-                                            if self.audio_fx.is_active() { pal.primary } else { fg },
-                                        );
-                                    },
-                                ) {
-                                    toggle_fx_from_np = true;
-                                }
-                            });
+                                            fg
+                                        },
+                                    );
+                                },
+                            ) {
+                                action_radio = true;
+                            }
+                            if draw_bare_action(
+                                ui,
+                                3,
+                                "np_fs_dl",
+                                if dl_done {
+                                    "Downloaded"
+                                } else {
+                                    "Download offline"
+                                },
+                                &|p, c, fg| {
+                                    if dl_done {
+                                        paint_check_circle(p, c, 6.4, pal.success);
+                                    } else {
+                                        paint_download_icon(p, c, 6.2, fg);
+                                    }
+                                },
+                            ) && !dl_done
+                            {
+                                action_download = true;
+                            }
+                            if draw_bare_action(
+                                ui,
+                                4,
+                                "np_fs_pl",
+                                "Add to Playlist",
+                                &|p, c, fg| paint_plus(p, c, 6.0, fg),
+                            ) {
+                                action_playlist = true;
+                            }
+                            if draw_bare_action(
+                                ui,
+                                5,
+                                "np_fs_fx",
+                                "Audio FX",
+                                &|p, c, fg| {
+                                    p.text(
+                                        c,
+                                        Align2::CENTER_CENTER,
+                                        "FX",
+                                        FontId::monospace(10.0),
+                                        if self.audio_fx.is_active() {
+                                            pal.primary
+                                        } else {
+                                            fg
+                                        },
+                                    );
+                                },
+                            ) {
+                                toggle_fx_from_np = true;
+                            }
                         },
                     );
 
-                    // Right-edge "<" toggle button to bring back the Queue column
+                    // Right-edge backgroundless "<" toggle to bring back the Queue column
                     let tog_rect = Rect::from_center_size(
-                        pos2(full_rect.right() - 16.0, full_rect.top() + 46.0 + body_h * 0.72),
-                        vec2(24.0, 52.0),
+                        pos2(full_rect.right() - 20.0, full_rect.top() + 46.0 + body_h * 0.72),
+                        vec2(28.0, 52.0),
                     );
                     let tog_resp = ui
                         .interact(tog_rect, Id::new("np_queue_expand"), Sense::click())
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text("Show queue panel");
-                    let tp = ui.painter();
-                    tp.rect_filled(
-                        tog_rect,
-                        CornerRadius::same(2),
-                        if tog_resp.hovered() {
-                            pal.surface_highest
-                        } else {
-                            pal.surface_container
-                        },
-                    );
-                    tp.rect_stroke(
-                        tog_rect,
-                        CornerRadius::same(2),
-                        Stroke::new(
-                            1.0_f32,
-                            if tog_resp.hovered() {
-                                pal.primary
-                            } else {
-                                pal.outline
-                            },
-                        ),
-                        StrokeKind::Inside,
-                    );
-                    tp.text(
-                        tog_rect.center(),
+                    let th = if anim {
+                        ui.ctx().animate_bool_with_time(
+                            Id::new("np_tog_ex_hov"),
+                            tog_resp.hovered(),
+                            0.10,
+                        )
+                    } else if tog_resp.hovered() {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    ui.painter().text(
+                        pos2(tog_rect.center().x - th * 2.0, tog_rect.center().y),
                         Align2::CENTER_CENTER,
                         "<",
-                        FontId::monospace(14.0),
-                        if tog_resp.hovered() {
-                            pal.on_surface
-                        } else {
-                            pal.on_surface_variant
-                        },
+                        FontId::monospace(17.0),
+                        lerp_c(pal.text_dim, pal.on_surface, 0.45 + th * 0.55),
                     );
                     if tog_resp.clicked() {
                         self.np_fullscreen_mode = false;
                     }
                 } else {
+                // Keep anim bool updated so collapsing/expanding always animates both directions
+                let _ = if anim {
+                    ui.ctx()
+                        .animate_bool_with_time(Id::new("np_fs_anim"), false, 0.24)
+                } else {
+                    0.0
+                };
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
 
@@ -8068,48 +8136,32 @@ impl KuroApp {
                     );
                 });
 
-                // Divider ">" toggle button (right where user marked it!) to open centered full-screen Now Playing
+                // Divider backgroundless ">" toggle button to open centered full-screen Now Playing
                 let collapse_rect = Rect::from_center_size(
                     pos2(full_rect.left() + left_w, full_rect.top() + 46.0 + body_h * 0.74),
-                    vec2(22.0, 48.0),
+                    vec2(26.0, 48.0),
                 );
                 let collapse_resp = ui
                     .interact(collapse_rect, Id::new("np_queue_collapse"), Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .on_hover_text("Full-screen player (hide queue)");
-                let cp = ui.painter();
-                cp.rect_filled(
-                    collapse_rect,
-                    CornerRadius::same(2),
-                    if collapse_resp.hovered() {
-                        pal.surface_highest
-                    } else {
-                        pal.surface_container
-                    },
-                );
-                cp.rect_stroke(
-                    collapse_rect,
-                    CornerRadius::same(2),
-                    Stroke::new(
-                        1.0_f32,
-                        if collapse_resp.hovered() {
-                            pal.primary
-                        } else {
-                            pal.outline
-                        },
-                    ),
-                    StrokeKind::Inside,
-                );
-                cp.text(
-                    collapse_rect.center(),
+                let ch = if anim {
+                    ui.ctx().animate_bool_with_time(
+                        Id::new("np_tog_col_hov"),
+                        collapse_resp.hovered(),
+                        0.10,
+                    )
+                } else if collapse_resp.hovered() {
+                    1.0
+                } else {
+                    0.0
+                };
+                ui.painter().text(
+                    pos2(collapse_rect.center().x + ch * 2.0, collapse_rect.center().y),
                     Align2::CENTER_CENTER,
                     ">",
-                    FontId::monospace(14.0),
-                    if collapse_resp.hovered() {
-                        pal.on_surface
-                    } else {
-                        pal.on_surface_variant
-                    },
+                    FontId::monospace(17.0),
+                    lerp_c(pal.text_dim, pal.on_surface, 0.45 + ch * 0.55),
                 );
                 if collapse_resp.clicked() {
                     self.np_fullscreen_mode = true;
