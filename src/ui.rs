@@ -92,6 +92,7 @@ fn normalize_preset(preset: &str) -> &str {
         "mono" => "mono",
         "amber" => "amber",
         "phosphor" => "phosphor",
+        "adaptive" => "adaptive",
         // Migrate all legacy presets (amethyst, rose, mint, peach, dynamic, ruby, ice, champagne, silver) to Nothing Red
         _ => "nothing",
     }
@@ -99,15 +100,48 @@ fn normalize_preset(preset: &str) -> &str {
 
 impl M3Palette {
     fn for_library(preset: &str, custom_accent: [u8; 3]) -> Self {
+        Self::for_library_with_cover(preset, custom_accent, None)
+    }
+
+    fn for_library_with_cover(
+        preset: &str,
+        custom_accent: [u8; 3],
+        adaptive_cover: Option<Color32>,
+    ) -> Self {
         let key = normalize_preset(preset);
         if key == "custom" {
             return Self::from_seed(custom_accent, false);
+        }
+        if key == "adaptive" {
+            let cover = adaptive_cover.unwrap_or(Color32::from_rgb(195, 200, 212));
+            return Self::for_adaptive(cover);
         }
         if let Some(&(_, _, seed, mono)) = THEME_PRESETS.iter().find(|(k, _, _, _)| *k == key) {
             Self::from_seed(seed, mono)
         } else {
             Self::from_seed([215, 25, 33], false)
         }
+    }
+
+    /// Adaptive theme: strictly keeps the MONO OLED environment intact and only gently shifts
+    /// the accent color toward the currently playing cover art.
+    fn for_adaptive(cover: Color32) -> Self {
+        let cr = cover.r() as f32 / 255.0;
+        let cg = cover.g() as f32 / 255.0;
+        let cb = cover.b() as f32 / 255.0;
+        let max_c = cr.max(cg).max(cb).max(0.001);
+        let boost = (0.88 / max_c).clamp(1.0, 2.2);
+        let bright = Color32::from_rgb(
+            (cr * boost * 255.0).round().clamp(0.0, 255.0) as u8,
+            (cg * boost * 255.0).round().clamp(0.0, 255.0) as u8,
+            (cb * boost * 255.0).round().clamp(0.0, 255.0) as u8,
+        );
+        let primary = lerp_c(Color32::from_rgb(245, 245, 245), bright, 0.42);
+        let mut base = Self::from_seed([245, 245, 245], true);
+        base.primary = primary;
+        base.on_primary = Color32::BLACK;
+        base.on_primary_container = primary;
+        base
     }
 
     fn from_seed(seed: [u8; 3], monochrome: bool) -> Self {
@@ -501,6 +535,7 @@ pub struct KuroApp {
     wf_target: [f32; 72],
     audio_fx: AudioFxConfig,
     np_corner_tint: Color32,
+    adaptive_seed: Option<Color32>,
     visualizer: AudioVisualizer,
     vis_bars: [f32; 28],
     vis_peaks: [f32; 28],
@@ -737,6 +772,7 @@ impl KuroApp {
             wf_target: init_wf,
             audio_fx: AudioFxConfig::normal(),
             np_corner_tint: OLED_BLACK,
+            adaptive_seed: None,
             visualizer: AudioVisualizer::start(),
             vis_bars: [0.0; 28],
             vis_peaks: [0.0; 28],
@@ -876,7 +912,7 @@ impl KuroApp {
 
     /// 120Hz silky animation engine with strictly clamped dt (max 16ms) so waking
     /// from 300ms idle NEVER skips frames or teleports an animation.
-    fn update_ui_animations(&mut self) -> bool {
+    fn update_ui_animations(&mut self, now: f64) -> bool {
         let now_inst = Instant::now();
         let raw_dt = now_inst.duration_since(self.last_frame_instant).as_secs_f32();
         self.last_frame_instant = now_inst;
@@ -1061,10 +1097,21 @@ impl KuroApp {
             }
         }
 
+        // Ensure hires cover is fetched when Adaptive theme is active (single 512px slot, 0 extra RAM)
+        if normalize_preset(&self.library.theme_preset) == "adaptive" {
+            if let Some(track) = active_track {
+                if !is_local_track(track) {
+                    let t_url = track.thumb_url();
+                    if !t_url.is_empty() {
+                        self.thumbnails.request_hires(&track.id, &t_url);
+                    }
+                }
+            }
+        }
+
         // Subtle atmospheric cover glow color from active hires cover (rendered dim alpha 6..10 orbiting in Now Playing)
-        let tint_target = active_track
-            .and_then(|t| self.thumbnails.get_hires_color(&t.id))
-            .unwrap_or(Color32::from_rgb(36, 38, 44));
+        let hires_color = active_track.and_then(|t| self.thumbnails.get_hires_color(&t.id));
+        let tint_target = hires_color.unwrap_or(Color32::from_rgb(36, 38, 44));
         if !anim_on || self.np_corner_tint == tint_target {
             self.np_corner_tint = tint_target;
         } else {
@@ -1077,11 +1124,39 @@ impl KuroApp {
             }
         }
 
+        if normalize_preset(&self.library.theme_preset) == "adaptive"
+            && hires_color != self.adaptive_seed
+        {
+            self.adaptive_seed = hires_color;
+            let next = M3Palette::for_library_with_cover(
+                &self.library.theme_preset,
+                self.library.custom_accent,
+                self.adaptive_seed,
+            );
+            if next != self.target_pal {
+                self.target_pal = next;
+                if !anim_on {
+                    self.pal = next;
+                    self.pal_morph_from = next;
+                    self.pal_morphing = false;
+                } else {
+                    self.pal_morph_from = self.pal;
+                    self.pal_morph_start = now;
+                    self.pal_morphing = true;
+                    moving = true;
+                }
+            }
+        }
+
         moving
     }
 
     fn apply_theme_target(&mut self, ctx: &egui::Context, save: bool) {
-        let next = M3Palette::for_library(&self.library.theme_preset, self.library.custom_accent);
+        let next = M3Palette::for_library_with_cover(
+            &self.library.theme_preset,
+            self.library.custom_accent,
+            self.adaptive_seed,
+        );
         self.target_pal = next;
         if !self.library.animations_enabled {
             self.pal = next;
@@ -4926,34 +5001,6 @@ impl KuroApp {
                                 self.toggle_mute();
                             }
 
-                            let on_queue = self.nav_view == NavView::Queue;
-                            if icon_button(
-                                ui,
-                                vec2(26.0, 26.0),
-                                "Open Queue",
-                                &pal,
-                                anim,
-                                |p, r, hov| {
-                                    let c = if on_queue || hov {
-                                        pal.on_surface
-                                    } else {
-                                        pal.on_surface_variant
-                                    };
-                                    paint_queue_icon(p, r.center() - vec2(0.0, 1.5), 6.8, c);
-                                    if on_queue {
-                                        p.circle_filled(
-                                            pos2(r.center().x, r.bottom() + 1.5),
-                                            1.8,
-                                            pal.primary,
-                                        );
-                                    }
-                                },
-                            )
-                            .clicked()
-                            {
-                                self.set_nav(NavView::Queue, now);
-                            }
-
                             // Radio toggle moved to right cluster so Play/Pause is strictly centered
                             let ap_on = self.library.autoplay;
                             if icon_button(
@@ -7595,7 +7642,55 @@ impl KuroApp {
                 glass_card_frame(20, Margin::same(16), &pal).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         if let Some(tab) = self.settings_tab {
-                            if m3_button(ui, "< BACK", M3BtnStyle::Tonal, 32.0, &pal) {
+                            let (back_rect, back_resp) =
+                                ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+                            let back_resp = back_resp
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text("Back");
+                            let hov_t = if anim {
+                                ui.ctx().animate_bool_with_time(
+                                    back_resp.id.with("hov"),
+                                    back_resp.hovered(),
+                                    0.10,
+                                )
+                            } else if back_resp.hovered() {
+                                1.0
+                            } else {
+                                0.0
+                            };
+                            let press_t = if anim {
+                                ui.ctx().animate_bool_with_time(
+                                    back_resp.id.with("prs"),
+                                    back_resp.is_pointer_button_down_on(),
+                                    0.06,
+                                )
+                            } else {
+                                0.0
+                            };
+                            let draw_rect = back_rect.shrink(press_t * 1.1);
+                            let p = ui.painter();
+                            p.rect_filled(
+                                draw_rect,
+                                CornerRadius::same(2),
+                                lerp_c(pal.surface_high, pal.surface_highest, hov_t),
+                            );
+                            p.rect_stroke(
+                                draw_rect,
+                                CornerRadius::same(2),
+                                Stroke::new(
+                                    1.0_f32,
+                                    lerp_c(pal.outline, pal.primary, hov_t * 0.45),
+                                ),
+                                StrokeKind::Inside,
+                            );
+                            paint_carbon(
+                                p,
+                                CarbonIcon::ArrowLeft,
+                                draw_rect.center(),
+                                16.0,
+                                pal.on_surface,
+                            );
+                            if back_resp.clicked() {
                                 self.settings_tab = None;
                             }
                             ui.add_space(10.0);
@@ -7640,33 +7735,63 @@ impl KuroApp {
                     let draw_row = |ui: &mut Ui, label: &str, tab: SettingsTab, badge: bool| -> bool {
                         let width = ui.available_width().max(120.0);
                         let (rect, resp) =
-                            ui.allocate_exact_size(vec2(width, 48.0), Sense::click());
+                            ui.allocate_exact_size(vec2(width, 50.0), Sense::click());
                         let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                        let hov_t = if anim {
+                            ui.ctx().animate_bool_with_time(
+                                Id::new(("set_cat_hov", label)),
+                                resp.hovered(),
+                                0.10,
+                            )
+                        } else if resp.hovered() {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                        let press_t = if anim {
+                            ui.ctx().animate_bool_with_time(
+                                Id::new(("set_cat_prs", label)),
+                                resp.is_pointer_button_down_on(),
+                                0.06,
+                            )
+                        } else {
+                            0.0
+                        };
+                        let draw_rect = rect.shrink(press_t * 1.1);
                         let p = ui.painter();
                         p.rect_filled(
-                            rect,
+                            draw_rect,
                             CornerRadius::same(2),
-                            if resp.hovered() {
-                                pal.surface_highest
-                            } else {
-                                pal.surface_container
-                            },
+                            lerp_c(pal.surface_container, pal.surface_highest, hov_t),
                         );
                         p.rect_stroke(
-                            rect,
+                            draw_rect,
                             CornerRadius::same(2),
-                            Stroke::new(1.0_f32, HAIRLINE),
+                            Stroke::new(
+                                1.0_f32,
+                                lerp_c(pal.outline_variant, pal.outline, hov_t),
+                            ),
                             StrokeKind::Inside,
                         );
+                        let icon_center = pos2(draw_rect.left() + 26.0, draw_rect.center().y);
+                        let icon_col = lerp_c(pal.on_surface_variant, pal.on_surface, 0.72 + hov_t * 0.28);
+                        match tab {
+                            SettingsTab::Accounts => paint_profile_icon(p, icon_center, 7.2, icon_col),
+                            SettingsTab::Audio => paint_carbon(p, CarbonIcon::VolumeUp, icon_center, 18.0, icon_col),
+                            SettingsTab::Appearance => paint_carbon(p, CarbonIcon::Star, icon_center, 18.0, icon_col),
+                            SettingsTab::Sync => paint_carbon(p, CarbonIcon::Folder, icon_center, 18.0, icon_col),
+                            SettingsTab::Network => paint_carbon(p, CarbonIcon::Link, icon_center, 18.0, icon_col),
+                            SettingsTab::Other => paint_carbon(p, CarbonIcon::Settings, icon_center, 18.0, icon_col),
+                        }
                         p.text(
-                            pos2(rect.left() + 18.0, rect.center().y),
+                            pos2(draw_rect.left() + 50.0, draw_rect.center().y),
                             Align2::LEFT_CENTER,
                             label,
                             FontId::proportional(14.5),
                             pal.on_surface,
                         );
                         if badge {
-                            let bc = pos2(rect.right() - 42.0, rect.center().y);
+                            let bc = pos2(draw_rect.right() - 42.0, draw_rect.center().y);
                             p.circle_filled(bc, 8.0, red);
                             p.text(
                                 bc,
@@ -7677,13 +7802,12 @@ impl KuroApp {
                             );
                         }
                         p.text(
-                            pos2(rect.right() - 18.0, rect.center().y),
+                            pos2(draw_rect.right() - 18.0 + hov_t * 2.5, draw_rect.center().y),
                             Align2::RIGHT_CENTER,
                             ">",
                             FontId::monospace(15.0),
-                            pal.text_dim,
+                            lerp_c(pal.text_dim, pal.on_surface_variant, hov_t),
                         );
-                        let _ = tab;
                         resp.clicked()
                     };
 
@@ -7722,6 +7846,32 @@ impl KuroApp {
                     if let Some(t) = picked {
                         self.settings_tab = Some(t);
                     }
+
+                    ui.add_space(18.0);
+                    ui.vertical_centered(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.label(
+                            RichText::new(format!("Kuro v{}", env!("CARGO_PKG_VERSION")))
+                                .font(FontId::monospace(10.5))
+                                .color(pal.text_dim),
+                        );
+                        let link = ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new("github.com/AtomaSYASYA/Kuro")
+                                        .font(FontId::monospace(10.5))
+                                        .color(pal.text_dim)
+                                        .underline(),
+                                )
+                                .sense(Sense::click()),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        if link.clicked() {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                "https://github.com/AtomaSYASYA/Kuro",
+                            ));
+                        }
+                    });
                 }
 
                 // Accounts (YouTube & SoundCloud local login + library auto-sync)
@@ -8010,6 +8160,67 @@ impl KuroApp {
                             let ctx = ui.ctx().clone();
                             self.apply_theme_target(&ctx, true);
                         }
+
+                        // Standalone Adaptive Accent Mode card (MONO base + subtle cover accent shift)
+                        let adaptive_on = normalize_preset(&self.library.theme_preset) == "adaptive";
+                        let adaptive_preview = M3Palette::for_adaptive(
+                            self.adaptive_seed
+                                .unwrap_or(Color32::from_rgb(195, 200, 212)),
+                        )
+                        .primary;
+                        Frame::NONE
+                            .fill(if adaptive_on {
+                                pal.surface_high
+                            } else {
+                                pal.surface_low
+                            })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if adaptive_on {
+                                    pal.primary
+                                } else {
+                                    pal.outline_variant
+                                },
+                            ))
+                            .corner_radius(CornerRadius::same(2))
+                            .inner_margin(Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let (dot_rect, _) =
+                                        ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                                    ui.painter().rect_filled(
+                                        dot_rect,
+                                        CornerRadius::same(2),
+                                        adaptive_preview,
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 1.0;
+                                        ui.label(
+                                            RichText::new("Adaptive Theme")
+                                                .size(13.0)
+                                                .color(pal.on_surface),
+                                        );
+                                        ui.label(
+                                            RichText::new("MONO base with subtle cover accent shift")
+                                                .size(11.0)
+                                                .color(pal.text_dim),
+                                        );
+                                    });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if m3_switch(ui, "adaptive_theme_switch", adaptive_on, &pal)
+                                        {
+                                            self.library.theme_preset = if adaptive_on {
+                                                "mono".to_string()
+                                            } else {
+                                                "adaptive".to_string()
+                                            };
+                                            let ctx = ui.ctx().clone();
+                                            self.apply_theme_target(&ctx, true);
+                                        }
+                                    });
+                                });
+                            });
 
                         ui.horizontal(|ui| {
                             ui.label(
@@ -13439,7 +13650,7 @@ impl eframe::App for KuroApp {
 
         self.fx_toggle_clicked_this_frame = false;
         self.update_theme_morph(ctx);
-        let ui_anim_moving = self.update_ui_animations();
+        let ui_anim_moving = self.update_ui_animations(now);
         self.handle_shortcuts(ctx);
         self.poll_background_tasks(ctx, now);
         self.poll_player();
@@ -15153,14 +15364,25 @@ fn draw_m3_empty_state(
 fn swatch_chip(ui: &mut Ui, label: &str, color: Color32, selected: bool, pal: &M3Palette) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(64.0, 56.0), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let hov_t = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("sw_hov"), resp.hovered(), 0.10);
+    let press_t = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("sw_prs"), resp.is_pointer_button_down_on(), 0.06);
     let p = ui.painter();
     let cc = pos2(rect.center().x, rect.top() + 20.0);
+    let r_fill = 15.0 + hov_t * 1.1 - press_t * 1.8;
     if selected {
-        p.circle_stroke(cc, 19.0, Stroke::new(2.0_f32, pal.primary));
-    } else if resp.hovered() {
-        p.circle_stroke(cc, 18.0, Stroke::new(1.2_f32, pal.outline_variant));
+        p.circle_stroke(cc, 19.0 - press_t * 1.4, Stroke::new(2.0_f32, pal.primary));
+    } else if hov_t > 0.01 {
+        p.circle_stroke(
+            cc,
+            18.0 + hov_t * 0.6 - press_t * 1.4,
+            Stroke::new(1.2_f32, lerp_c(Color32::TRANSPARENT, pal.outline, hov_t)),
+        );
     }
-    p.circle_filled(cc, 15.0, color);
+    p.circle_filled(cc, r_fill, color);
     if selected {
         paint_check_mark(p, cc, 6.2, Color32::from_rgb(20, 18, 24));
     }
@@ -15172,7 +15394,7 @@ fn swatch_chip(ui: &mut Ui, label: &str, color: Color32, selected: bool, pal: &M
         if selected {
             pal.on_surface
         } else {
-            pal.on_surface_variant
+            lerp_c(pal.on_surface_variant, pal.on_surface, hov_t * 0.6)
         },
     );
     resp.clicked()
@@ -15184,6 +15406,9 @@ fn m3_switch(ui: &mut Ui, id_salt: &str, on: bool, pal: &M3Palette) -> bool {
     let t = ui
         .ctx()
         .animate_bool_with_time(Id::new(id_salt), on, 0.14);
+    let press_t = ui
+        .ctx()
+        .animate_bool_with_time(Id::new(id_salt).with("prs"), resp.is_pointer_button_down_on(), 0.06);
     let track_col = lerp_c(pal.surface_container, pal.primary, t);
     let thumb_col = lerp_c(pal.on_surface_variant, pal.on_primary, t);
     let p = ui.painter();
@@ -15191,11 +15416,14 @@ fn m3_switch(ui: &mut Ui, id_salt: &str, on: bool, pal: &M3Palette) -> bool {
     p.rect_stroke(
         rect,
         CornerRadius::same(2),
-        Stroke::new(1.0_f32, if on { pal.primary } else { HAIRLINE_ACTIVE }),
+        Stroke::new(1.0_f32, if on { pal.primary } else { pal.outline }),
         StrokeKind::Inside,
     );
     let tx = rect.left() + 11.0 + t * 22.0;
-    let thumb = Rect::from_center_size(pos2(tx, rect.center().y), vec2(14.0, 14.0));
+    let thumb = Rect::from_center_size(
+        pos2(tx, rect.center().y),
+        vec2(14.0 + press_t * 2.5, 14.0 - press_t * 1.2),
+    );
     p.rect_filled(thumb, CornerRadius::same(1), thumb_col);
     resp.clicked()
 }
@@ -15203,7 +15431,7 @@ fn m3_switch(ui: &mut Ui, id_salt: &str, on: bool, pal: &M3Palette) -> bool {
 fn glass_card_frame(_radius: u8, margin: Margin, pal: &M3Palette) -> Frame {
     Frame::NONE
         .fill(pal.surface_container)
-        .stroke(Stroke::new(1.0_f32, HAIRLINE))
+        .stroke(Stroke::new(1.0_f32, pal.outline_variant))
         .corner_radius(CornerRadius::same(2))
         .inner_margin(margin)
 }
@@ -15231,24 +15459,34 @@ fn rail_icon_item(
     } else {
         0.0
     };
+    let press_t = if anim {
+        ui.ctx().animate_bool_with_time(
+            Id::new(id_salt).with("prs"),
+            resp.is_pointer_button_down_on(),
+            0.06,
+        )
+    } else {
+        0.0
+    };
+    let draw_rect = rect.shrink(press_t * 2.0);
     let p = ui.painter();
 
     if active {
-        p.rect_filled(rect, CornerRadius::same(2), pal.surface_container);
+        p.rect_filled(draw_rect, CornerRadius::same(2), pal.surface_container);
     } else if hov_t > 0.01 {
         p.rect_filled(
-            rect,
+            draw_rect,
             CornerRadius::same(2),
             lerp_c(Color32::TRANSPARENT, pal.surface_highest, hov_t),
         );
     }
 
-    let fg = if active || resp.hovered() {
+    let fg = if active {
         pal.on_surface
     } else {
-        pal.on_surface_variant
+        lerp_c(pal.on_surface_variant, pal.on_surface, hov_t)
     };
-    draw_icon(p, rect.center(), fg);
+    draw_icon(p, draw_rect.center(), fg);
 
     if let Some(n) = badge {
         let badge_text = if n > 99 {
@@ -15293,51 +15531,109 @@ fn m3_segment(
     let resp = ui
         .interact(rect, Id::new(id_salt), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
+    let hov_t = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("seg_hov"), resp.hovered(), 0.10);
+    let press_t = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("seg_prs"), resp.is_pointer_button_down_on(), 0.06);
+    let draw_rect = rect.shrink(press_t * 1.1);
     let p = ui.painter();
     if active {
-        p.rect_filled(rect, cr, active_bg);
-    } else if resp.hovered() {
-        p.rect_filled(rect, cr, pal.surface_highest);
+        p.rect_filled(draw_rect, cr, active_bg);
+    } else if hov_t > 0.01 {
+        p.rect_filled(
+            draw_rect,
+            cr,
+            lerp_c(Color32::TRANSPARENT, pal.surface_highest, hov_t),
+        );
     }
     p.text(
-        rect.center(),
+        draw_rect.center(),
         Align2::CENTER_CENTER,
         label,
         FontId::monospace(10.8),
         if active {
             active_fg
-        } else if resp.hovered() {
-            pal.on_surface
         } else {
-            pal.on_surface_variant
+            lerp_c(pal.on_surface_variant, pal.on_surface, hov_t)
         },
     );
     resp.clicked()
 }
 
 fn m3_button(ui: &mut Ui, label: &str, style: M3BtnStyle, height: f32, pal: &M3Palette) -> bool {
-    let (bg, fg, stroke) = match style {
-        M3BtnStyle::Filled => (pal.on_surface, OLED_BLACK, Stroke::NONE),
+    let text = label.to_uppercase();
+    let font = FontId::monospace(10.8);
+    let galley = ui.fonts(|f| f.layout_no_wrap(text, font, Color32::WHITE));
+    let desired = vec2((galley.size().x + 20.0).max(height), height);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    // Ultra-lightweight event-driven animations: egui only repaints during the 60-120ms hover/press
+    // transition and uses 0% CPU and 0 extra RAM when idle.
+    let hov_t = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("btn_hov"), resp.hovered(), 0.10);
+    let press_t = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("btn_prs"), resp.is_pointer_button_down_on(), 0.06);
+
+    let (base_bg, hover_bg, fg, base_stroke, hover_stroke) = match style {
+        M3BtnStyle::Filled => (
+            pal.primary,
+            lerp_c(pal.primary, Color32::WHITE, 0.14),
+            pal.on_primary,
+            Color32::TRANSPARENT,
+            Color32::TRANSPARENT,
+        ),
         M3BtnStyle::Tonal => (
             pal.surface_container,
+            pal.surface_highest,
             pal.on_surface,
-            Stroke::new(1.0_f32, HAIRLINE),
+            pal.outline_variant,
+            pal.outline,
         ),
         M3BtnStyle::ErrorTonal => (
             pal.error_container,
+            lerp_c(pal.error_container, pal.error, 0.18),
             pal.error,
-            Stroke::new(1.0_f32, Color32::from_rgb(58, 20, 23)),
+            Color32::from_rgb(58, 20, 23),
+            pal.error,
         ),
-        M3BtnStyle::Text => (Color32::TRANSPARENT, pal.on_surface_variant, Stroke::NONE),
+        M3BtnStyle::Text => (
+            Color32::TRANSPARENT,
+            pal.surface_highest,
+            lerp_c(pal.on_surface_variant, pal.on_surface, hov_t),
+            Color32::TRANSPARENT,
+            Color32::TRANSPARENT,
+        ),
     };
-    let btn = Button::new(RichText::new(label.to_uppercase()).font(FontId::monospace(10.8)).color(fg))
-        .fill(bg)
-        .stroke(stroke)
-        .corner_radius(CornerRadius::same(2))
-        .min_size(vec2(0.0, height));
-    ui.add(btn)
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .clicked()
+
+    let bg = lerp_c(
+        lerp_c(base_bg, hover_bg, hov_t),
+        lerp_c(hover_bg, Color32::BLACK, 0.12),
+        press_t,
+    );
+    let stroke_col = lerp_c(base_stroke, hover_stroke, hov_t);
+    let draw_rect = rect.shrink(press_t * 1.2);
+    let p = ui.painter();
+    if bg.a() > 0 {
+        p.rect_filled(draw_rect, CornerRadius::same(2), bg);
+    }
+    if stroke_col.a() > 0 {
+        p.rect_stroke(
+            draw_rect,
+            CornerRadius::same(2),
+            Stroke::new(1.0_f32, stroke_col),
+            StrokeKind::Inside,
+        );
+    }
+    let text_pos = pos2(
+        draw_rect.center().x - galley.size().x * 0.5,
+        draw_rect.center().y - galley.size().y * 0.5,
+    );
+    p.galley(text_pos, galley, fg);
+    resp.clicked()
 }
 
 fn icon_button(
@@ -15360,14 +15656,24 @@ fn icon_button(
     } else {
         0.0
     };
+    let press_t = if anim {
+        ui.ctx().animate_bool_with_time(
+            resp.id.with("icon_prs"),
+            resp.is_pointer_button_down_on(),
+            0.06,
+        )
+    } else {
+        0.0
+    };
+    let draw_rect = rect.shrink(press_t * 1.8);
     if t > 0.01 {
         ui.painter().rect_filled(
-            rect,
+            draw_rect,
             CornerRadius::same(2),
             lerp_c(Color32::TRANSPARENT, pal.surface_highest, t),
         );
     }
-    paint_fn(ui.painter(), rect, resp.hovered());
+    paint_fn(ui.painter(), draw_rect, resp.hovered());
     resp
 }
 
