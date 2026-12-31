@@ -15,10 +15,6 @@ fn default_true() -> bool {
     true
 }
 
-fn default_visualizer_style() -> String {
-    "bars".to_string()
-}
-
 fn default_theme_preset() -> String {
     "mono".to_string()
 }
@@ -355,8 +351,6 @@ pub struct Library {
     pub eco_mode: bool,
     #[serde(default = "default_true")]
     pub visualizer_enabled: bool,
-    #[serde(default = "default_visualizer_style")]
-    pub visualizer_style: String,
     #[serde(default = "default_true")]
     pub loudness_normalize: bool,
     #[serde(default)]
@@ -402,7 +396,6 @@ impl Default for Library {
             smooth_transitions: true,
             eco_mode: false,
             visualizer_enabled: true,
-            visualizer_style: default_visualizer_style(),
             loudness_normalize: true,
             taste_artist_scores: HashMap::new(),
             taste_keyword_scores: HashMap::new(),
